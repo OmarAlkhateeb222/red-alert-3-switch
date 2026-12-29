@@ -1,0 +1,65 @@
+#pragma once
+
+#include "xenos_processor.h"
+#include "indexed_output.h"
+#include "screen_draw.h"
+#include "ui_draw.h"
+#include <map>
+#include "../../switch/host/include/rex/ra3_overlay.h"
+
+namespace ra3::gpu {
+class DekoIndexedProcessor final : public IndexedDrawProcessor {
+  std::vector<ProgramPair> programs;
+  IndexedOutput output;
+  IndexedStream stream;
+  screen::Frame pending;
+  screen::MovieHistory video;
+  screen::IntroTiming intro;
+  uint32_t repeats=0,padding=0;
+  uint32_t masked=0,details=0;
+  uint32_t rejectedGrids=0,effects=0,shadowDraws=0;
+  uint32_t waterDraws=0,waterFallbacks=0,trackDraws=0;
+  uint32_t uploads=0,lightUpdates=0,infantry=0,colored=0,maskMisses=0;
+  world::LightHistory light;
+  world::Pacing pacing;
+  bool traceLayers=false;
+  // Each patched fetch layout needs its own declaration, even for a shared program.
+  struct Layout {
+    std::vector<uint32_t> words;
+    const IndexedOutput::WorldProgram* program;
+    world::Declaration declaration;
+  };
+  std::map<uint64_t,Layout> layouts;
+  IndexedUpload scratch{};
+  std::array<std::array<uint32_t,5>,48> teamColors{};
+  unsigned colorCount=0,infantryFrames=0;
+  bool haveInfantry=false;
+  std::vector<uint32_t> gridTrace;
+  bool haveWriteMask=false,haveDetails=false,haveModels=false;
+  overlay::SceneView scene=overlay::SceneView::All;
+  bool sampled=false,reportedGrid=false;
+  std::array<LiveTexture,192> atlases{};
+  std::array<uint64_t,256> seen{};
+  uint32_t uiDraws=0,uiFrames=0,cacheHits=0,uiMiss=0;
+  uint64_t lastTick=0;
+  bool haveUi=false;
+  uint32_t terrainDraws=0,modelDraws=0,worldFrames=0;
+  bool haveWorld=false;
+  const char* DrawLayer(const std::optional<world::Material>& material);
+  size_t seenCount=0;
+  uint32_t swaps=0,images=0,movies=0;
+  bool CaptureScreen(rex::graphics::xenos::PrimitiveType,uint32_t,bool,bool) override;
+  bool opened = false;
+  bool reportedSwapError = false;
+  bool reportedDraw = false;
+  bool reportedPresent = false;
+ public:
+  DekoIndexedProcessor(rex::graphics::GraphicsSystem* system,rex::system::KernelState* kernel,
+                       IndexedShaders&& shaders,std::vector<ProgramPair>&& names);
+  bool SetupContext() override;
+  void ShutdownContext() override;
+  bool SubmitIndexed(uint32_t id,IndexedUpload&& upload) override;
+  bool IssueCopy() override;
+  void IssueSwap(uint32_t front,uint32_t width,uint32_t height) override;
+};
+}  // namespace ra3::gpu

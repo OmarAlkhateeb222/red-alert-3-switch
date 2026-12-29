@@ -1,0 +1,263 @@
+#pragma once
+#include "framebuffer.h"
+
+// The title's Render2D batches use a position, UV and diffuse color. They can
+// reference a subrectangle of a much larger atlas, including a 4096x1024 BC3.
+namespace ra3::gpu::ui {
+namespace xe=rex::graphics::xenos;
+namespace reg=rex::graphics::reg;
+using screen::Registers;
+using screen::Fetch;
+constexpr uint64_t render2D=0xA09D15C344237F6Bull;
+constexpr uint64_t observedVertex=0xA1E54232BBC24282ull;
+
+inline bool candidate(const Registers& regs,xe::PrimitiveType type,uint32_t count,
+                      bool indexed,bool explicitMode,bool allowQuads=false,bool allowStrips=false) {
+  const auto draw=regs.Get<reg::VGT_DRAW_INITIATOR>();
+  const bool faces=(type==xe::PrimitiveType::kTriangleList && count%3==0) ||
+                   (allowStrips && type==xe::PrimitiveType::kTriangleStrip && count>=3) ||
+                   (allowQuads && type==xe::PrimitiveType::kQuadList && count%4==0 && count/4<=65535/6);
+  return !explicitMode && count && count<=65535 && faces && type==draw.prim_type &&
+         count==draw.num_indices && !draw.not_eop && draw.major_mode==xe::MajorMode::kImplicit &&
+         draw.source_select==(indexed ? xe::SourceSelect::kDMA : xe::SourceSelect::kAutoIndex) &&
+         regs.Get<reg::RB_MODECONTROL>().edram_mode==xe::EdramMode::kColorDepth;
+}
+
+// Read unaligned DMA data in 16-byte blocks so the compiler can reverse
+// bytes and reduce eight index ranges in parallel on ARM64.
+template<bool Swap>
+inline std::pair<unsigned,unsigned> indices16(const std::byte* src,std::span<uint16_t> dst) {
+  std::array<uint16_t,8> lo{},hi{},block;
+  lo.fill(0xffff);
+  size_t i=0;
+  for (;i+8<=dst.size();i+=8) {
+    std::memcpy(block.data(),src+2*i,16);
+    for (unsigned j=0;j<8;++j) {
+      if constexpr (Swap) block[j]=std::byteswap(block[j]);
+      lo[j]=std::min(lo[j],block[j]);
+      hi[j]=std::max(hi[j],block[j]);
+    }
+    std::memcpy(dst.data()+i,block.data(),16);
+  }
+  auto first=*std::min_element(lo.begin(),lo.end()),last=*std::max_element(hi.begin(),hi.end());
+  for (;i<dst.size();++i) {
+    uint16_t v;
+    std::memcpy(&v,src+2*i,2);
+    if constexpr (Swap) v=std::byteswap(v);
+    dst[i]=v;
+    first=std::min(first,v);
+    last=std::max(last,v);
+  }
+  if (first) for (auto& v:dst) v=uint16_t(v-first);
+  return {first,last};
+}
+
+// Include the base vertex before compacting the active interval. Xbox offsets
+// wrap at 24 bits, so a negative base may cancel an unsigned DMA index.
+template<class Declaration,class Read>
+bool geometry(const Registers& regs,const Declaration& decl,Read&& read,IndexedUpload& out,
+              bool allowQuads=false,bool copyPixelBank=true,bool allowStrips=false) {
+  using namespace rex::graphics;
+  const auto draw=regs.Get<reg::VGT_DRAW_INITIATOR>();
+  const unsigned count=draw.num_indices;
+  if (!candidate(regs,draw.prim_type,count,draw.source_select==xe::SourceSelect::kDMA,false,allowQuads,allowStrips)) return false;
+  const auto dma=regs.Get<reg::VGT_DMA_SIZE>();
+  const unsigned base=regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
+  const unsigned step=draw.index_size==xe::IndexFormat::kInt16 ? 2 : 4;
+  std::span<const std::byte> ib;
+  if (draw.source_select==xe::SourceSelect::kDMA) {
+    if (dma.num_words<count || (step==2 && dma.swap_mode!=xe::Endian::kNone &&
+        dma.swap_mode!=xe::Endian::k8in16)) return false;
+    ib=read(regs[XE_GPU_REG_VGT_DMA_BASE]&~(step-1),count*step);
+    if (ib.size()!=count*step) return false;
+  }
+  auto index=[&](unsigned i) {
+    uint32_t value=i;
+    if (!ib.empty()) {
+      if (step==2) {
+        uint16_t word;
+        std::memcpy(&word,ib.data()+2*i,2);
+        value=xe::GpuSwap(word,dma.swap_mode);
+      } else {
+        std::memcpy(&value,ib.data()+4*i,4);
+        value=xe::GpuSwap(value,dma.swap_mode);
+      }
+    }
+    return (value+base)&0xffffffu;
+  };
+  const bool quads=draw.prim_type==xe::PrimitiveType::kQuadList;
+  if (!quads) out.indices.resize(count);
+  unsigned first=0xffffffu,last=0;
+  if (draw.prim_type==xe::PrimitiveType::kTriangleStrip && !ib.empty() &&
+      regs.Get<reg::PA_SU_SC_MODE_CNTL>().multi_prim_ib_ena) {
+    // Identify the reset before rebasing, and exclude it from the fetch span.
+    const auto reset=regs.Get<reg::VGT_MULTI_PRIM_IB_RESET_INDX>().reset_indx;
+    const unsigned marker=(base+(step==2 ? uint16_t(reset) : reset))&0xffffffu;
+    for (unsigned i=0;i<count;++i) {
+      const unsigned v=index(i);
+      if (v==marker) continue;
+      first=std::min(first,v); last=std::max(last,v);
+    }
+    if (last<first || last-first>=65535) return false;
+    for (unsigned i=0;i<count;++i) {
+      const unsigned v=index(i);
+      out.indices[i]=v==marker ? 0xffffu : uint16_t(v-first);
+    }
+  } else if (!quads && !ib.empty() && step==2) {
+    const auto [lo,hi]=dma.swap_mode==xe::Endian::k8in16 ?
+        indices16<true>(ib.data(),out.indices) : indices16<false>(ib.data(),out.indices);
+    first=(base+lo)&0xffffffu;
+    last=(base+hi)&0xffffffu;
+    // A partial wrap spans more than 65535 vertices. A full wrap, such
+    // as a negative base cancelling every index, preserves the deltas.
+    if (last<first) return false;
+  } else {
+    for (unsigned i=0;i<count;++i) {
+      const auto v=index(i);
+      if (!quads) out.indices[i]=uint16_t(v);
+      first=std::min(first,v); last=std::max(last,v);
+    }
+    if (last-first>65535) return false;
+    if (quads) {
+      out.indices.clear();
+      out.indices.reserve(count/4*6);
+      for (unsigned i=0;i<count;i+=4)
+        for (unsigned j:{0,1,2,0,2,3}) out.indices.push_back(uint16_t(index(i+j)-first));
+    } else if (uint16_t(first)) {
+      for (auto& v:out.indices) v=uint16_t(v-uint16_t(first));
+    }
+  }
+  if constexpr (std::is_same_v<Declaration,VertexDeclaration>) {
+    if (!decl.unpack(regs,out.indices,read,out.vertices,out.fetch.emplace(),first)) return false;
+  } else if (!decl.unpackRange(regs,first,last-first,read,out.vertices,out.fetch.emplace())) return false;
+  // Render2D uses c124..127. Copy the complete hardware constant bank, even
+  // when the guest size register only describes the last uploaded range.
+  const auto vs=regs.Get<reg::SQ_VS_CONST>().base,ps=regs.Get<reg::SQ_PS_CONST>().base;
+  if (vs>256 || ps>256) return false;
+  std::memcpy(out.vertexConstants.data(),&regs[XE_GPU_REG_SHADER_CONSTANT_000_X+4*vs],4096);
+  if (copyPixelBank) std::memcpy(out.pixelConstants.data(),&regs[XE_GPU_REG_SHADER_CONSTANT_000_X+4*ps],4096);
+  return true;
+}
+
+// Menu atlas padding can carry saturated RGB under zero alpha. Keep the BC3
+// alpha plane and clear only fully invisible blocks before linear filtering.
+inline unsigned clearPadding(std::span<uint32_t> bc3) {
+  unsigned cleared=0;
+  for (size_t i=0;i+3<bc3.size();i+=4) {
+    // Endpoints 255,0 and sixteen selectors of 1.
+    if (bc3[i]!=0x924900ffu || bc3[i+1]!=0x24924924u || !(bc3[i+2]|bc3[i+3])) continue;
+    bc3[i+2]=bc3[i+3]=0;
+    ++cleared;
+  }
+  return cleared;
+}
+
+inline Fetch atlasKey(Fetch tf) {
+  // The same image can be bound for two different passes. A 2D
+  // non-array sampler only uses X/Y addressing, never clamp_z.
+  if (tf.dimension==xe::DataDimension::k2DOrStacked && !tf.stacked)
+    tf.clamp_z=xe::ClampMode::kRepeat;
+  return tf;
+}
+
+// Cache only when the entire mapped base level still matches. Guest addresses
+// are recycled during loading. A matching address alone isn't a cache hit.
+struct Atlas {
+  Fetch descriptor{};
+  std::vector<std::byte> bytes;
+  uint64_t used=0;
+
+  // FXOceanCubeMap has six contiguous, linear 128x128 FP16 faces. The
+  // remaining levels live at a different address. Never treat them as faces.
+  template<class Read>
+  bool oceanCube(Fetch tf,Read&& read,IndexedUpload& out,bool resident) {
+    if (tf.type!=xe::FetchConstantType::kTexture || !tf.base_address ||
+        tf.dimension!=xe::DataDimension::kCube || tf.tiled || tf.stacked ||
+        tf.size_2d.width!=127 || tf.size_2d.height!=127 || tf.pitch!=4 ||
+        tf.format!=screen::Format::k_16_16_16_16_FLOAT || tf.endianness!=xe::Endian::kNone ||
+        tf.mip_min_level) return false;
+    constexpr unsigned length=128*128*6*8;
+    auto src=read(uint32_t(tf.base_address)<<12,length);
+    if (src.size()!=length) return false;
+    out.rgba.clear();
+    if (resident && bytes.size()==length && !std::memcmp(&tf,&descriptor,sizeof(tf)) &&
+        !std::memcmp(src.data(),bytes.data(),length)) return true;
+    bytes.assign(src.begin(),src.end());
+    descriptor=tf;
+    out.rgba.resize(length/4);
+    std::memcpy(out.rgba.data(),src.data(),length);
+    return true;
+  }
+
+  template<class Read>
+  bool prepare(Fetch tf,Read&& read,IndexedUpload& out,bool resident,bool native=false) {
+    tf=atlasKey(tf);
+    out.width=tf.size_2d.width+1;
+    out.height=tf.size_2d.height+1;
+    const unsigned w=out.width,h=out.height;
+    if (!screen::baseLevel(tf,w,h) || h>2048 || w*h>2048*2048) return false;
+    if (resident && !bytes.empty() && !std::memcmp(&tf,&descriptor,sizeof(tf))) {
+      auto now=read(uint32_t(tf.base_address)<<12,bytes.size());
+      if (now.size()==bytes.size() && !std::memcmp(now.data(),bytes.data(),bytes.size())) {
+        out.rgba.clear();
+        return true;
+      }
+    }
+    std::span<const std::byte> source;
+    auto map=[&](uint32_t a,size_t n) {
+      if (n<=16*1024*1024) source=read(a,n);
+      return source;
+    };
+    auto level=tf;
+    level.mip_max_level=0;
+    auto pixels=native ? texture::decode(level,map,true) : screen::color(tf,map);
+    if (!pixels || source.empty()) return false;
+    bytes.assign(source.begin(),source.end());
+    descriptor=tf;
+    out.rgba=std::move(*pixels);
+    return true;
+  }
+};
+
+// A 720p color-only layer, independent of the strict standalone EDRAM
+// resolve path. Use the hardware viewport and clip the two scissor rectangles.
+inline std::optional<frame::State> state(const Registers& regs,unsigned width=screen::width,unsigned height=screen::height) {
+  using namespace rex::graphics;
+  using Blend=RasterOptions::Blend;
+  frame::State s{{regs.Get<reg::RB_COLOR_INFO>().color_base,width,height}};
+  const auto window=regs.Get<reg::PA_SC_WINDOW_SCISSOR_TL>();
+  const auto limit=regs.Get<reg::PA_SC_WINDOW_SCISSOR_BR>();
+  const auto tl=regs.Get<reg::PA_SC_SCREEN_SCISSOR_TL>();
+  const auto br=regs.Get<reg::PA_SC_SCREEN_SCISSOR_BR>();
+  const auto offset=regs.Get<reg::PA_SC_WINDOW_OFFSET>();
+  const int ox=window.window_offset_disable ? 0 : int(offset.window_x_offset);
+  const int oy=window.window_offset_disable ? 0 : int(offset.window_y_offset);
+  const int x=std::max({0,int(tl.tl_x),int(window.tl_x)+ox});
+  const int y=std::max({0,int(tl.tl_y),int(window.tl_y)+oy});
+  const int right=std::min({int(width),int(br.br_x),int(limit.br_x)+ox});
+  const int bottom=std::min({int(height),int(br.br_y),int(limit.br_y)+oy});
+  if (right<=x || bottom<=y) return {};
+  auto& r=s.raster;
+  r.x=x; r.y=y; r.width=right-x; r.height=bottom-y;
+  const auto color=regs.Get<reg::RB_COLORCONTROL>();
+  r.writeMask=regs.Get<reg::RB_COLOR_MASK>().value&15;
+  const auto blend=regs.Get<reg::RB_BLENDCONTROL>().value&0x1fffu;
+  r.blend=blend==0x101 ? Blend::Additive : blend==0x701 ? Blend::Premultiplied :
+          blend==0x106 ? Blend::AlphaAdditive : blend==1 ? Blend::Replace : Blend::Straight;
+  const bool move=regs.Get<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable;
+  const float adjust=regs.Get<reg::PA_SU_VTX_CNTL>().pix_center==xe::PixelCenter::kD3DZero ? .5f : 0.f;
+  const float sx=2.f/width,sy=-2.f/height;
+  auto& sys=s.system;
+  sys[0]=sx*regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE);
+  sys[1]=sy*regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE);
+  // This layer has no depth attachment. Keep all UI vertices inside the clip interval.
+  sys[2]=0.f; sys[6]=.5f;
+  sys[4]=sx*(regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET)+adjust+(move ? offset.window_x_offset : 0))-1.f;
+  sys[5]=sy*(regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET)+adjust+(move ? offset.window_y_offset : 0))+1.f;
+  sys[8]=float(color.alpha_test_enable);
+  sys[9]=float(color.alpha_func);
+  sys[10]=color.alpha_test_enable ? regs.Get<float>(XE_GPU_REG_RB_ALPHA_REF) : 0.f;
+  if (!sys[0] || !sys[1] || !std::all_of(sys.begin(),sys.begin()+11,[](float v){return std::isfinite(v);})) return {};
+  return s;
+}
+}  // namespace ra3::gpu::ui

@@ -13,6 +13,7 @@ longjmp_address = 0x8281E0A0
 
 # Ziele, die nur per direktem Sprung (b) erreicht werden; die Analyse erkennt sie nicht selbst als Funktion.
 [functions]
+"0x8288E180" = { end = 0x8288E1A0 }  # EN/ES export 492, reachable by ordinal
 "0x82A02E20" = {}   # b bei 0x82A0375C
 "0x8267FE00" = {}   # b bei 0x8267FF40
 "0x82994818" = {}   # b bei 0x826690F4

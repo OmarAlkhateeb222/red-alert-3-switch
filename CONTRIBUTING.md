@@ -1,0 +1,56 @@
+# Developing the Switch port
+
+Use [BUILD.md](BUILD.md) for the Windows environment and supported Xbox 360 inputs. Keep generated code, test outputs and your private SD package outside version control.
+
+## Source map
+
+| Area | Start here |
+| --- | --- |
+| Windows build and staging | [build.py](build.py), [stage_game.py](tools/stage_game.py), [package_game.py](tests/package_game.py) |
+| Game startup, settings and input | [ra3_app.h](ra3_nvk/src/ra3_app.h), [ra3_startup.h](ra3_nvk/switch/host/include/rex/ra3_startup.h), [ra3_menue.cpp](ra3_nvk/switch/host/ra3_menue.cpp) |
+| Xbox draws, scene passes and frame timing | [deko3d_backend.cpp](ra3_nvk/src/gpu/deko3d_backend.cpp), [world_draw.h](ra3_nvk/src/gpu/world_draw.h) |
+| Terrain, water and effects | [terrain_mesh.h](ra3_nvk/src/gpu/terrain_mesh.h), [shader sources](ra3_nvk/src/gpu/shaders) |
+| HUD and movies | [ui_draw.h](ra3_nvk/src/gpu/ui_draw.h), [screen_draw.h](ra3_nvk/src/gpu/screen_draw.h), [movie_simd.py](tests/movie_simd.py) |
+| ARM64 translation | [translate_game.py](tests/translate_game.py), [build_game_archive.py](tests/build_game_archive.py), [overrides.toml](ra3/overrides.toml) |
+| SDK integration | [sdk-nvk.patch](sdk-nvk.patch), [switch_build.py](tests/switch_build.py), [check_runtime.py](tests/check_runtime.py) |
+
+### Build sequence
+
+1. Validate the input program pair and verify the staged directory. Build an analyzer and translate the private shader catalog from the owner's `system.big`.
+2. Compile the deko3D backend, launcher and SDK runtime with temporary patched SDK files. Build the pinned FFmpeg fork and check that it includes the raw XMA decoder.
+3. Run the PC code generator and apply direct-call optimizations. The ARM64 build applies NEON optimizations to private copies of four verified movie workers. The generated source files remain untouched by that step.
+4. Audit guest imports and dispatch entries, link the ELF, then package the NRO and verify its contents. See `<work>/first-boot.json` for the local build ID and file inventory. Keep the unstripped ELF for local debugging.
+
+Two console services, `XeKeysConsolePrivateKeySign` and `XeKeysConsoleSignatureVerification`, return `X_STATUS_NOT_SUPPORTED`. Features that rely on those services may fail.
+
+## Tests
+
+From PowerShell at the repository root, use the same environment and work directory as the build.
+
+```powershell
+python tests/check_startup.py
+python tests/check_host.py
+python tests/test_public_build.py
+python build.py test --work C:\RA3\work
+```
+
+The first three commands use synthetic fixtures. The last uses your built shader catalog and needs a desktop OpenGL driver, SDL2, FreeType and libpng. The 0.23.0 desktop suite has 88 checks. A passing desktop run cannot establish Switch performance.
+
+To compare two private ARM64 builds, install `unicorn` and `pyelftools` into your Python environment. Run `python tests/check_movie_jobs.py OLD.elf NEW.elf C:\RA3\work\sd\switch\ra3-first-boot\game\default.xex`. This compares memory and register output across 320 synthetic jobs. Instruction counts are specific to those fixtures.
+
+## Reporting a bug
+
+Open an [issue](https://github.com/OmarAlkhateeb222/red-alert-3-switch/issues) with the commit, map or mission, handheld or docked mode, steps, expected behavior and what you saw. Indicate whether it happens with default settings.
+
+- **Combat drops** · Note army size and whether disabling shadows changes the slowdown. Copy `rex_stderr.log` before restarting and run `python tests/scene_perf.py --segments PATH_TO_LOG` locally. Share the summary for the fight. Incomplete intervals may be omitted.
+- **Missing commander video** · Include the mission and dialogue cue, and whether the voice plays. State whether the main intro movies display normally.
+- **Text colors** · Identify the menu, faction and exact text affected. Mention whether the text remains readable.
+- **Intro playback** · Let the opening movie run for 30 seconds and stay at the menu for a few seconds. The local `ra3-intro.log` records changed images and submissions for up to 90 seconds. Still images may legitimately repeat.
+
+Logs are in `/switch/ra3-first-boot/logs/rex/`. Review excerpts for personal information. Do not post full logs, dumps, game files, build outputs, translated shaders, private artwork or saved games.
+
+## Sending changes
+
+Create a branch from `main`, keep the change focused and describe what you tested. Include remaining hardware limitations in the pull request. You can enable the local source check with `git config --local core.hooksPath .githooks` if you have no other hooks configured.
+
+Before committing, review `git diff --cached --stat` and run `python tools/check_public.py --index`. Run `python tools/check_public.py` after committing. The pre-push hook checks the proposed history and a 500,000,000-byte uncompressed Git object limit. These checks supplement manual review. They cannot establish the origin of arbitrary source text.

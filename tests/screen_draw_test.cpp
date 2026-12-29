@@ -1,0 +1,548 @@
+#include "world_draw.h"
+#include <cassert>
+#include <cstdio>
+#include <memory>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
+using namespace ra3::gpu::screen;
+using namespace rex::graphics;
+constexpr unsigned W=1280,H=720;
+static_assert(W==width && H==height);
+
+static void bind(Registers& r,unsigned slot,const Fetch& tf) {
+  std::memcpy(&r[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+slot*6],&tf,sizeof(tf));
+}
+static Fetch descriptor(uint32_t w,uint32_t h,uint32_t base,Format format) {
+  Fetch f{};
+  f.type=xe::FetchConstantType::kTexture;
+  f.dimension=xe::DataDimension::k2DOrStacked;
+  f.format=format;
+  f.pitch=w/32;
+  f.base_address=base>>12;
+  f.size_2d.width=w-1;
+  f.size_2d.height=h-1;
+  f.swizzle=xe::XE_GPU_TEXTURE_SWIZZLE_RGBA;
+  return f;
+}
+
+int main(int argc,char** argv) {
+#ifdef _WIN32
+  assert(_setmode(_fileno(stdin),_O_BINARY)!=-1);
+#endif
+  auto file=std::make_unique<Registers>();
+  auto& regs=*file;
+  regs[XE_GPU_REG_RB_MODECONTROL]=4;
+  regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(4u<<16)|(2u<<6)|13u;
+  using P=xe::PrimitiveType;
+  assert(candidate(regs,P::kQuadList,4,false,false));
+  assert(!candidate(regs,P::kQuadList,4,true,false));
+  assert(!candidate(regs,P::kQuadList,4,false,true));
+  assert(!candidate(regs,P::kTriangleList,6,false,false));
+  Frame frame;
+  IntroTiming timing;
+  for (unsigned i=0;i<60;++i) assert(!timing.menu());
+  timing.frame(1000,true);
+  timing.frame(1999,false);
+  timing.frame(2000,true);
+  for (unsigned i=0;i<29;++i) assert(!timing.menu());
+  timing.frame(91000,true);
+  for (unsigned i=0;i<29;++i) assert(!timing.menu());
+  assert(timing.menu() && !timing.menu());
+  timing.frame(92000,true);
+  assert(timing.elapsed==90000 && timing.seconds[0].flips==2 && timing.seconds[0].changes==1);
+  assert(timing.seconds[1].flips==1 && timing.seconds[1].changes==1);
+  std::vector<uint8_t> data(5*1024*1024);
+  auto read=[&](uint32_t a,size_t n)->std::span<const std::byte>{
+    if (a>data.size() || n>data.size()-a) return {};
+    return std::as_bytes(std::span(data).subspan(a,n));
+  };
+  constexpr uint32_t addr=0x1000;
+  auto rgb=descriptor(W,H,addr,Format::k_8_8_8_8);
+  rgb.swizzle=XE_GPU_MAKE_TEXTURE_SWIZZLE(B,G,R,1);
+  rgb.mip_max_level=15;
+  bind(regs,0,rgb);
+  unsigned images=0;
+  std::vector<uint8_t> source(W*H*3);
+  while (std::fread(source.data(),1,source.size(),stdin)==source.size()) {
+    for (unsigned i=0;i<W*H;++i)
+      std::memcpy(data.data()+addr+4*i,source.data()+i*3,3);
+    assert(frame.capture(regs,bootPixel,read) && frame.source==Source::Image);
+    for(unsigned i=0;i<W*H;++i) {
+      const auto* p=source.data()+3*i;
+      assert(frame.pixels[i]==(0xff000000u|(unsigned(p[0])<<16)|(p[1]<<8)|p[2]));
+    }
+    ++images;
+    frame.reset();
+    const auto* decoded=frame.pixels.data();
+    assert(!frame.imageBytes.empty() && frame.capture(regs,bootPixel,read));
+    assert(frame.pixels.data()==decoded && frame.pixels.size()==W*H);
+    frame.reset();
+    assert(!frame.capture(regs,bootPixel,[&](uint32_t a,size_t n){return read(a,n-1);}));
+    const auto last=frame.pixels.back();
+    data[addr+4*(W*H-1)]^=1;
+    assert(frame.capture(regs,bootPixel,read) && frame.pixels.back()==(last^0x10000u));
+    frame.reset();
+  }
+  assert(images==5);
+  std::printf("PASS: %u 720p title screens, %u pixels, opaque BGRA and level zero.\n",images,images*W*H);
+  rgb.format=Format::k_2_10_10_10_AS_16_16_16_16;
+  rgb.swizzle=xe::XE_GPU_TEXTURE_SWIZZLE_RGBA;
+  const uint32_t packed=1023u|(512u<<10)|(3u<<30);
+  std::memcpy(data.data()+addr,&packed,4);
+  auto scanout=color(rgb,read);
+  assert(scanout && scanout->front()==0xff0080ffu);
+  regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(6u<<16)|(2u<<6)|4u;
+  assert(candidate(regs,P::kTriangleList,6,false,false));
+  regs[XE_GPU_REG_RB_MODECONTROL]=6;
+  assert(!candidate(regs,P::kTriangleList,6,false,false));
+  regs[XE_GPU_REG_RB_MODECONTROL]=4;
+  for (bool tiled:{false,true}) {
+    std::fill(data.begin(),data.end(),0);
+    constexpr uint32_t addresses[]={addr,0x200000,0x300000};
+    for (unsigned slot=0;slot<3;++slot) {
+      auto w=slot ? W/2 : W;
+      auto h=slot ? H/2 : H;
+      auto f=descriptor(w,h,addresses[slot],Format::k_8);
+      f.tiled=tiled;
+      f.endianness=xe::Endian::k8in32;
+      const unsigned pitch=slot ? 768 : W;
+      f.pitch=pitch/32;
+      bind(regs,slot,f);
+      for (unsigned y=0;y<h;++y) for (unsigned x=0;x<w;++x) {
+        unsigned pos=tiled ? texture_util::GetTiledOffset2D(x,y,pitch,0) : y*pitch+x;
+        unsigned code=slot==1 ? 90 : slot==2 ? 240 : (x<W/2 ? 81 : 16);
+        data.at(addresses[slot]+(pos^3))=y>=h/2 ? (slot ? 128 : 235) : code;
+      }
+    }
+    assert(frame.capture(regs,videoPixel,read) && frame.source==Source::Video);
+    assert(frame.yuv.size()==W*H*3/2 && frame.yuv[0]==235 && frame.yuv[(H-1)*W]==81);
+    MovieHistory history;
+    assert(!history.matches(frame) && frame.imageBytes.empty());
+    history.remember(frame);
+    assert(frame.capture(regs,videoPixel,read) && history.matches(frame));
+    frame.yuv.back()^=1;
+    assert(!history.matches(frame));
+    frame.yuv.back()^=1;
+    ++frame.matrix.rgb[0].bias;
+    assert(!history.matches(frame));
+    --frame.matrix.rgb[0].bias;
+    history.held=4;
+    assert(history.matches(frame));
+    history.reset();
+    assert(!history.matches(frame));
+    assert(frame.yuv[W*H]==128 && frame.yuv[W*H+W*H/4-1]==90 && frame.yuv.back()==240);
+    frame.convert();
+    assert(frame.pixels.front()==0xffffffffu && frame.pixels[(H-1)*W]==0xff0000ffu);
+    assert(frame.pixels.back()!=frame.pixels[(H-1)*W]);
+    assert(!frame.capture(regs,videoPixel,[&](uint32_t a,size_t n){return read(a,n-1);}));
+    bind(regs,2,regs.GetTextureFetch(1));
+    assert(!frame.capture(regs,videoPixel,read));
+    frame.reset();
+    assert(frame.source==Source::None && frame.pixels.empty());
+  }
+  std::puts("PASS: quads, triangle lists, RGB10A2, flipped linear/tiled 4:2:0, endian, truncated and overlapping inputs.");
+  using namespace ra3::gpu;
+  world::Pacing pace;
+  pace.presented(100000,false);
+  pace.presented(133000,true);
+  pace.presented(183000,false);
+  assert(pace.window.lights==1 && pace.window.lightUs==33000);
+  assert(pace.window.others==1 && pace.window.otherUs==50000);
+  assert(1==pace.window.over50 && !pace.window.over100 && pace.window.longest==50000);
+  pace.window={};
+  pace.presented(283000,true);
+  pace.last=0; // menu, loading screen or a failed presentation
+  pace.presented(9000000,false);
+  assert(pace.window.lights==1 && !pace.window.others && pace.window.longest==100000);
+  assert(pace.window.over50==1 && pace.window.over100==1);
+  std::puts("PASS: presentation gaps across reports, shadow refreshes, thresholds and menu reset.");
+
+  for (unsigned n:{1u,2u,3u,4u,7u,8u,9u,15u,16u,19u,606u,9867u,65535u}) {
+    std::vector<std::byte> input(1+n*4);
+    auto* src=input.data()+1;
+    for (unsigned i=0;i<n*4;++i) src[i]=std::byte((17*i+(i>>3)+53)%251);
+    for (bool swap:{false,true}) {
+      std::vector<uint16_t> expected(n),actual(n);
+      std::memcpy(expected.data(),src,n*2);
+      if (swap) for (auto& v:expected) v=std::byteswap(v);
+      const auto [lo,hi]=swap ? ui::indices16<true>(src,actual) : ui::indices16<false>(src,actual);
+      assert(lo==*std::min_element(expected.begin(),expected.end()));
+      assert(hi==*std::max_element(expected.begin(),expected.end()));
+      for (auto& v:expected) v=uint16_t(v-lo);
+      assert(actual==expected);
+    }
+    for (auto order:{xe::Endian::kNone,xe::Endian::k8in16,xe::Endian::k8in32,xe::Endian::k16in32}) {
+      std::vector<uint32_t> actual(n);
+      world::copyWords(actual.data(),src,n,order);
+      for (unsigned i=0;i<n;++i) {
+        uint32_t word;
+        std::memcpy(&word,src+i*4,4);
+        assert(actual[i]==xe::GpuSwap(word,order));
+      }
+    }
+  }
+  std::puts("PASS: unaligned mesh blocks and tails match scalar decoding through 65535 indices.");
+  const auto m=frame.matrix.normalized();
+  for (unsigned channel=0;channel<3;++channel) {
+    auto* row=&m[channel*4];
+    float value=std::clamp(row[0]*81+row[1]*90+row[2]*240+row[3]*255,0.f,255.f);
+    assert(std::abs(value-(channel==0 ? 255.f : 0.f))<1.f);
+  }
+  // Exact texture layouts logged after Skip, with synthetic data at a local address.
+  const uint32_t layouts[][4]={
+    {0x00804802,0x86,0,0x00a80c14},{0x90004802,0x54,0x007fe7ff,0x00a80d10},
+    {0x84004802,0x54,0x000fe1ff,0x00a80d10},{0x90004802,0x86,0x0007e7ff,0x00a80c14},
+    {0x82004802,0x54,0x000060ff,0x00a80d10},{0x90004802,0x54,0x00ffe7ff,0x00a80d10},
+    {0xa0004802,0x54,0x007fefff,0x00a80d10},{0x88004802,0x54,0x000fe3ff,0x00a80d10},
+    {0x88004802,0x54,0x007fe3ff,0x00a80d10}
+  };
+  std::fill(data.begin(),data.end(),0);
+  ui::Atlas cache;
+  IndexedUpload batch{};
+  for (const auto& l:layouts) {
+    auto tf=std::bit_cast<Fetch>(std::array<uint32_t,6>{l[0],addr|l[1],l[2],l[3],3,0xa00});
+    assert(cache.prepare(tf,read,batch,true));
+    assert(batch.width*batch.height==batch.rgba.size() && !batch.rgba.empty());
+    assert(cache.prepare(tf,read,batch,true) && batch.rgba.empty());
+    auto alt=tf;
+    alt.clamp_z=xe::ClampMode::kClampToEdge;
+    assert(cache.prepare(alt,read,batch,true) && batch.rgba.empty());
+    alt.dword_0^=1u<<10;
+    assert(ui::atlasKey(alt).dword_0!=ui::atlasKey(tf).dword_0);
+    alt.stacked=1;
+    assert(ui::atlasKey(alt).clamp_z==xe::ClampMode::kClampToEdge);
+    data[addr]^=1;
+    assert(cache.prepare(tf,read,batch,true) && !batch.rgba.empty());
+    assert(!cache.prepare(tf,[&](uint32_t a,size_t n){return read(a,n-1);},batch,true));
+  }
+  std::puts("PASS: nine live menu layouts, 4096-wide BC3, reuse, invalidation and short reads.");
+  regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR]=W|(H<<16);
+  regs[XE_GPU_REG_PA_SC_SCREEN_SCISSOR_TL]=33|(44<<16);
+  regs[XE_GPU_REG_PA_SC_SCREEN_SCISSOR_BR]=W|(H<<16);
+  regs[XE_GPU_REG_PA_CL_VPORT_XSCALE]=std::bit_cast<unsigned>(640.f);
+  regs[XE_GPU_REG_PA_CL_VPORT_YSCALE]=std::bit_cast<unsigned>(-360.f);
+  regs[XE_GPU_REG_RB_BLENDCONTROL0]=0x07010706;
+  regs[XE_GPU_REG_RB_COLOR_MASK]=15;
+  auto state=ui::state(regs);
+  assert(state && state->raster.writeMask==15);
+  regs[XE_GPU_REG_RB_COLOR_MASK]=0;
+  assert(ui::state(regs)->raster.writeMask==0);
+  regs[XE_GPU_REG_RB_COLOR_MASK]=7;
+  assert(ui::state(regs)->raster.writeMask==7);
+  regs[XE_GPU_REG_RB_COLOR_MASK]=15;
+  assert(state && state->raster.width==W-33 && state->raster.height==H-44);
+  assert(state->raster.blend==RasterOptions::Blend::Straight);
+  assert(state->system[0]==1.f && state->system[1]==1.f);
+  VertexDeclaration decl{};
+  using V=xe::VertexFormat;
+  decl.inputs[0]={3,6,0,3,V::k_32_32_32_FLOAT,{0,1,2,5}};
+  decl.inputs[1]={3,6,3,2,V::k_32_32_FLOAT,{0,1,4,4}};
+  decl.inputs[2]={3,6,5,1,V::k_8_8_8_8,{2,1,0,3}};
+  xe::xe_gpu_vertex_fetch_t vf{};
+  vf.type=xe::FetchConstantType::kVertex;
+  vf.size=8*6; vf.address=addr/4;
+  std::memcpy(&regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+6],&vf,sizeof(vf));
+  for (unsigned i=0;i<8;++i) std::memcpy(data.data()+addr+i*24,&i,4);
+  regs[XE_GPU_REG_VGT_INDX_OFFSET]=2;
+  assert(ui::candidate(regs,P::kTriangleList,6,false,false));
+  assert(ui::geometry(regs,decl,read,batch) && batch.vertices[0]==2 && batch.vertices[60]==7);
+  regs[XE_GPU_REG_VGT_INDX_OFFSET]=3;
+  assert(!ui::geometry(regs,decl,read,batch));
+  regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(4u<<16)|(2u<<6)|unsigned(P::kQuadList);
+  assert(!ui::geometry(regs,decl,read,batch));
+  assert(ui::geometry(regs,decl,read,batch,true));
+  assert(batch.indices==std::vector<uint16_t>({0,1,2,0,2,3}) && batch.vertices[0]==3);
+  regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(65532u<<16)|(2u<<6)|unsigned(P::kQuadList);
+  assert(!ui::geometry(regs,decl,read,batch,true));
+  regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(4u<<16)|(2u<<6)|unsigned(P::kTriangleStrip);
+  assert(!ui::geometry(regs,decl,read,batch,true));
+  assert(ui::geometry(regs,decl,read,batch,true,false,true));
+  assert(batch.indices==std::vector<uint16_t>({0,1,2,3}));
+  regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(2u<<16)|(2u<<6)|unsigned(P::kTriangleStrip);
+  assert(!ui::geometry(regs,decl,read,batch,true,false,true));
+  regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(65532u<<16)|unsigned(P::kTriangleList);
+  assert(ui::candidate(regs,P::kTriangleList,65532,true,false,true,true));
+  regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(6u<<16)|4u;
+  regs[XE_GPU_REG_VGT_DMA_BASE]=addr+512;
+  regs[XE_GPU_REG_VGT_DMA_SIZE]=6;
+  regs[XE_GPU_REG_VGT_INDX_OFFSET]=0xfffffe;
+  uint16_t indices[]={5,6,7,7,6,8};
+  std::memcpy(data.data()+addr+512,indices,sizeof(indices));
+  assert(ui::candidate(regs,P::kTriangleList,6,true,false));
+  assert(ui::geometry(regs,decl,read,batch) && batch.vertices[0]==3 && batch.vertices[36]==6);
+  assert(batch.indices[5]==3 && batch.vertices.size()==48);
+  {
+    world::Declaration packed{};
+    packed.count=packed.buffers=1;
+    packed.streams[0]={3,6,3,0,0};
+    packed.attr[0].format=V::k_32_32_32_FLOAT;
+    const uint16_t strip[]={5,6,7,0xfffe,6,7,8};
+    std::memcpy(data.data()+addr+512,strip,sizeof(strip));
+    regs[XE_GPU_REG_VGT_DMA_SIZE]=7;
+    regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(7u<<16)|unsigned(P::kTriangleStrip);
+    regs[XE_GPU_REG_PA_SU_SC_MODE_CNTL]=1u<<21;
+    regs[XE_GPU_REG_VGT_MULTI_PRIM_IB_RESET_INDX]=0xfffe;
+    assert(ui::geometry(regs,packed,read,batch,true,false,true));
+    assert(batch.indices==std::vector<uint16_t>({0,1,2,0xffff,1,2,3}) && batch.vertices.size()==21);
+    assert(world::camera(regs,world::Pass::Tracks)->raster.restart);
+    regs[XE_GPU_REG_PA_SU_SC_MODE_CNTL]=0;
+    assert(!ui::geometry(regs,packed,read,batch,true,false,true));
+    regs[XE_GPU_REG_VGT_DMA_SIZE]=6;
+    regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(6u<<16)|4u;
+    std::memcpy(data.data()+addr+512,indices,sizeof(indices));
+  }
+  regs[XE_GPU_REG_VGT_INDX_OFFSET]=0xfffffa;
+  assert(!ui::geometry(regs,decl,read,batch)); // wraps only some of the six indices
+  // Rebase a draw that crosses 0xffff. The raw compact indices wrap to
+  // zero, but the difference from the original minimum must remain exact.
+  regs[XE_GPU_REG_VGT_INDX_OFFSET]=65529;
+  vf.size=65538*6;
+  std::memcpy(&regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+6],&vf,sizeof(vf));
+  auto shifted=[&](uint32_t a,size_t n) {
+    if (a==addr+65534*24) a=addr;
+    return read(a,n);
+  };
+  assert(ui::geometry(regs,decl,shifted,batch));
+  assert(batch.indices==std::vector<uint16_t>({0,1,2,2,1,3}));
+  regs[XE_GPU_REG_VGT_INDX_OFFSET]=0xfffffe;
+  vf.size=8*6;
+  std::memcpy(&regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+6],&vf,sizeof(vf));
+  regs[XE_GPU_REG_VGT_DMA_SIZE]=5;
+  assert(!ui::geometry(regs,decl,read,batch));
+  std::puts("PASS: Render2D viewport, scissor, alpha, automatic and DMA batches, signed base and bounds.");
+  for (auto fmt:{Format::k_DXT1,Format::k_DXT2_3,Format::k_DXT4_5}) {
+    auto tf=descriptor(256,128,addr,fmt);
+    tf.tiled=1;
+    tf.endianness=xe::Endian::k8in16;
+    for (unsigned i=0;i<65536;++i) data[addr+i]=uint8_t((i*93)^(i>>7));
+    auto decoded=color(tf,read);
+    assert(decoded && cache.prepare(tf,read,batch,false,true));
+    const unsigned words=fmt==Format::k_DXT1 ? 2 : 4;
+    assert(batch.rgba.size()==64*32*words);
+    for (unsigned i=0;i<64*32;++i) {
+      auto pixels=texture::decompress(fmt,batch.rgba.data()+i*words);
+      for (unsigned j=0;j<16;++j)
+        assert(pixels[j]==(*decoded)[(i/64*4+j/4)*256+i%64*4+j%4]);
+    }
+  }
+  std::puts("PASS: intact BC1, BC2 and BC3 blocks match the reference decoder.");
+  std::array<uint32_t,8> blocks={0x924900ff,0x24924924,0x000007e0,0x01010101,
+                                 0x924800ff,0x24924924,0x000007e0,0x01010101};
+  auto before=texture::decompress(Format::k_DXT4_5,blocks.data());
+  for (auto pixel:before) assert(!(pixel>>24));
+  assert(ui::clearPadding(blocks)==1 && !blocks[2] && !blocks[3] && blocks[6]==0x7e0);
+  assert(ui::clearPadding(blocks)==0);
+  std::puts("PASS: invisible menu padding only, movie repeats, chroma and matrix changes, refresh limit.");
+  if (argc<2) return 0;
+  regs[XE_GPU_REG_PA_CL_VPORT_ZSCALE]=std::bit_cast<unsigned>(1.f);
+  regs[XE_GPU_REG_RB_BLENDCONTROL0]=0x00010001;
+  auto worldState=world::camera(regs);
+  assert(worldState && worldState->raster.depthWrite && worldState->raster.depthFunc==3);
+  regs[XE_GPU_REG_RB_DEPTHCONTROL]=0x708766;
+  assert(world::camera(regs)->raster.depthFunc==6 && world::camera(regs)->raster.depthWrite);
+  regs[XE_GPU_REG_RB_DEPTHCONTROL]=0x708762;
+  regs[XE_GPU_REG_RB_BLENDCONTROL0]=0x07060706;
+  regs[XE_GPU_REG_PA_SU_SC_MODE_CNTL]=6;
+  const auto overlayState=world::camera(regs,world::Pass::Detail);
+  assert(overlayState && !overlayState->raster.depthWrite && overlayState->raster.depthFunc==6);
+  assert(overlayState->raster.blend==RasterOptions::Blend::Straight && overlayState->raster.clockwise);
+  assert(overlayState->raster.cull==RasterOptions::Cull::Back);
+  assert(world::material(0xB05A92D369E8BE80ull)->overlay());
+  using Blend=RasterOptions::Blend;
+  assert(!world::material(bootPixel,ui::render2D));
+  assert(world::material(world::spritePixel)->pass==world::Pass::Sprite);
+  for (uint64_t ps:{uint64_t(bootPixel),uint64_t(world::spritePixel)}) {
+    const auto m=world::material(ps,world::tracksVertex);
+    assert(m && m->pass==world::Pass::Tracks && m->strips() && m->effect() && m->texture==0);
+  }
+  const auto water=world::material(world::oceanPixel);
+  assert(water && water->water() && water->texture==1 && !water->effect());
+  const auto sea=world::camera(regs,water->pass);
+  assert(sea && sea->raster.depthWrite && sea->raster.depthFunc==6 && sea->raster.blend==Blend::Straight);
+  for (auto control:{0x400u,8u,0x706u}) {
+    regs[XE_GPU_REG_RB_BLENDCONTROL0]=control;
+    const auto mark=world::camera(regs,world::Pass::Tracks);
+    assert(mark && !mark->raster.depthWrite && mark->raster.depthFunc==6 && mark->system[6]>sea->system[6]);
+    assert(mark->raster.blend==(control==0x706 ? Blend::Straight : Blend::Multiply));
+  }
+  std::puts("PASS: ocean and tread depth, shared pixels, strip limits, restart and rebasing.");
+  {
+    Fetch cube{};
+    cube.type=xe::FetchConstantType::kTexture;
+    cube.dimension=xe::DataDimension::kCube;
+    cube.format=Format::k_16_16_16_16_FLOAT;
+    cube.pitch=4; cube.size_2d.width=cube.size_2d.height=127;
+    cube.size_2d.stack_depth=5; cube.base_address=addr>>12;
+    ui::Atlas env{};
+    assert(env.oceanCube(cube,read,batch,false) && batch.rgba.size()==128*128*6*2);
+    assert(env.oceanCube(cube,read,batch,true) && batch.rgba.empty());
+    assert(!env.oceanCube(cube,[&](uint32_t a,size_t n){return read(a,n-1);},batch,true));
+    cube.tiled=1;
+    assert(!env.oceanCube(cube,read,batch,true));
+  }
+  for (auto [control,mode]:{std::pair{0x01010101u,Blend::Additive},{0x01060106u,Blend::AlphaAdditive},
+                             {0x07060706u,Blend::Straight},{0x07010701u,Blend::Premultiplied}}) {
+    regs[XE_GPU_REG_RB_BLENDCONTROL0]=control;
+    assert(world::camera(regs)->raster.blend==mode);
+    for (auto key:{0x9FDF1AE15A14EDA0ull,0x7D73F19D30D3AADDull,0xD414A046258A1347ull,
+                  0xD452CCD1D2A91999ull,0x43EF70E8FE9BD60Aull,0x91CCCE29DE8C7086ull,
+                  0x8E772F7FC93B15B6ull,0x1E377F6A4E930920ull}) {
+      const auto m=world::material(key);
+      assert(m && m->effect() && !m->texture);
+      auto fx=world::camera(regs,m->pass);
+      assert(fx && !fx->raster.depthWrite && fx->raster.depthFunc==6 && fx->raster.blend==mode);
+    }
+  }
+  assert(!world::camera(regs,world::Pass::Shadow));
+  assert(world::material(0x64AEFABEAAF90BFAull)->pass==world::Pass::Infantry);
+  assert(world::material(0xCE8C47BAA254DAA1ull)->pass==world::Pass::Team);
+  assert(world::material(0x82E78FD6D37E0C68ull)->pass==world::Pass::Team);
+  assert(world::material(0xF0726921B600A976ull)->solidShadow());
+  assert(!world::material(0x6FBC5E77FC385756ull)->solidShadow());
+  for (unsigned bits:{0u,1u,2u,3u,0xfffffffdu}) {
+    regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031+4]=bits;
+    assert(world::recolor(*world::camera(regs,world::Pass::Infantry))==bool(bits&1));
+  }
+  world::LightHistory lightCache;
+  const auto basePS=regs.Get<reg::SQ_PS_CONST>().base;
+  const auto c0=XE_GPU_REG_SHADER_CONSTANT_000_X+4*basePS;
+  for (auto pass:{world::Pass::Infantry,world::Pass::Team}) {
+    for (unsigned lane=0;lane<4;++lane) regs[c0+lane]=std::bit_cast<uint32_t>(0.25f*lane);
+    const auto camera=world::camera(regs,pass);
+    assert(camera && camera->system[52]==0.f && camera->system[53]==.25f &&
+           camera->system[54]==.5f && camera->system[55]==.75f);
+  }
+  std::array<uint32_t,1024> bank{};
+  lightCache.terrain(bank);
+  assert(!lightCache.advance(true));
+  unsigned refreshes=0;
+  for (unsigned frame=0;frame<60;++frame) {
+    if (!lightCache.reuse()) { ++refreshes; lightCache.rendered=true; }
+    bank.fill(frame);
+    lightCache.terrain(bank);
+    lightCache.ground=true;
+    for (unsigned i=0;i<bank.size();++i)
+      assert(bank[i]==(i>=113*4 && i<117*4 ? frame-frame%3 : frame));
+    assert(lightCache.advance(true)==(frame%3!=2));
+    assert(!lightCache.ground && !lightCache.rendered);
+  }
+  assert(refreshes==20);
+  lightCache.rendered=true;
+  lightCache.terrain(bank);
+  assert(!lightCache.advance(true)); // no successful ground draw
+  lightCache.ground=lightCache.rendered=true;
+  lightCache.terrain(bank);
+  assert(lightCache.advance(true));
+  lightCache.ground=true;
+  assert(!lightCache.advance(false) && !lightCache.reuse()); // mode change / failed presentation
+  std::puts("PASS: faction selection, opaque caster routing, 20 light refreshes in 60 frames and camera isolation.");
+  regs[XE_GPU_REG_PA_SU_SC_MODE_CNTL]=0;
+  std::puts("PASS: color write masks, secondary terrain alpha blend, reversed depth and face culling.");
+  assert(world::normal10(0xffffffffu,V::k_10_11_11)==0x3fffffffu);
+  assert(world::normal10(0x80000000u|0x400u,V::k_10_11_11)==0x20000200u);
+  regs[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR]=1024|(1024<<16);
+  assert(!world::camera(regs));
+  assert(world::material(0x610D2213ECA43CC1ull)->pass==world::Pass::Ground && !world::material(bootPixel));
+  regs[XE_GPU_REG_PA_SC_SCREEN_SCISSOR_BR]=0x20002000;
+  regs[XE_GPU_REG_PA_CL_VPORT_XSCALE]=std::bit_cast<unsigned>(512.f);
+  regs[XE_GPU_REG_PA_CL_VPORT_YSCALE]=std::bit_cast<unsigned>(-512.f);
+  regs[XE_GPU_REG_RB_DEPTHCONTROL]=0x700766;
+  auto light=world::camera(regs,world::Pass::Shadow);
+  assert(light && light->target.width==1024 && light->target.height==1024 &&
+         light->system[0]==1.f && light->system[1]==1.f && light->raster.depthWrite &&
+         light->raster.depthFunc==6 && light->raster.blend==Blend::Replace);
+  std::puts("PASS: eight effect materials, quad expansion, four blend modes and separate light camera.");
+  FILE* f=std::fopen(argv[1],"rb");
+  assert(f);
+  uint64_t key;
+  unsigned seen=0,wide=0,grids=0,models=0,terrain=0,effects=0,shadows=0;
+  regs[XE_GPU_REG_VGT_DMA_SIZE]=6;
+  std::memcpy(data.data()+addr+512,indices,sizeof(indices));
+  vf.endian=xe::Endian::k8in32;
+  std::memcpy(&regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+190],&vf,sizeof(vf));
+  while (std::fread(&key,8,1,f)) {
+    uint32_t n,size;
+    assert(std::fread(&n,4,1,f) && std::fread(&size,4,1,f) && n<=4096 && size<=64);
+    std::vector<uint32_t> words(n);
+    std::vector<uint8_t> map(size);
+    assert(std::fread(words.data(),4,n,f)==n && std::fread(map.data(),1,size,f)==size);
+    const auto vs=GenericVertex::parse(words);
+    assert(vs && vs->key==key && size==2*vs->count);
+    uint32_t records;
+    assert(std::fread(&records,4,1,f));
+    for (unsigned r=0;r<records;++r) {
+      auto live=words;
+      uint64_t ps;
+      uint32_t lengths[2],count;
+      assert(std::fread(&ps,8,1,f) && world::material(ps,key));
+      assert(std::fread(lengths,4,2,f)==2 && std::fread(&count,4,1,f) && count==vs->count);
+      auto order=vs->fetches;
+      std::sort(order.begin(),order.begin()+count,[](auto a,auto b){return a.instruction<b.instruction;});
+      for (unsigned j=0;j<count;++j) assert(std::fread(&live[3*order[j].instruction],4,3,f)==3);
+      auto replay=GenericVertex::parse(live);
+      world::Declaration camera;
+      assert(replay && replay->key==key && camera.bind(live,*replay,map));
+      camera.tileGrid=key==world::tileShader;
+      for (unsigned j=0;j<2;++j) {
+        auto buffer=vf;
+        buffer.address=(j+1)*0x100000/4;
+        buffer.size=lengths[j];
+        std::memcpy(&regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+188+2*j],&buffer,sizeof(buffer));
+      }
+      regs[XE_GPU_REG_VGT_INDX_OFFSET]=0;
+      unsigned limit=camera.tileGrid ? 1024 : lengths[1]/camera.streams[0].stride;
+      assert(limit>=4 && limit<=65536);
+      uint16_t test[]={1,2,3,3,2,uint16_t(limit-1)};
+      std::memcpy(data.data()+addr+512,test,sizeof(test));
+      assert(ui::geometry(regs,camera,read,batch) && batch.indices[5]==limit-2);
+      if (camera.tileGrid) {
+        assert(batch.vertices.size()==world::tileWords && batch.vertices.back()==1);
+        auto table=batch.vertices;
+        assert(!terrain::expand(table,batch.indices)); // last index jumps to another cell
+        const uint16_t compact[]={0,1,2,3,4,5};
+        assert(terrain::expand(table,compact) && table.size()==6*12);
+        table=batch.vertices;
+        table.back()=1022;
+        assert(!terrain::expand(table,compact));
+        table.pop_back();
+        assert(!terrain::expand(table,compact));
+        assert(!ui::geometry(regs,camera,[&](uint32_t a,size_t n){return read(a,a==0x200000 ? n-4 : n);},batch));
+        ++grids;
+      } else if (world::material(ps,key)->terrain()) ++terrain;
+      else if (world::material(ps,key)->shadow()) ++shadows;
+      else if (world::material(ps,key)->effect()) ++effects;
+      else ++models;
+      regs[XE_GPU_REG_VGT_INDX_OFFSET]=0xfffffe;
+      std::memcpy(data.data()+addr+512,indices,sizeof(indices));
+      std::memcpy(&regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+190],&vf,sizeof(vf));
+    }
+    if (vs->count>world::maxAttributes) continue;
+    // Supply a local float4 stream with the disc shader's live write masks.
+    for (unsigned j=0;j<vs->count;++j) {
+      auto input=vs->fetches[j];
+      auto i=3*input.instruction;
+      words[i]=0x05f80000u|(input.reg<<12);
+      words[i+1]=38u<<16;
+      for (unsigned k=0;k<4;++k) words[i+1]|=((input.mask&(1<<k)) ? k : 7)<<(3*k);
+      words[i+2]=4;
+    }
+    auto bound=GenericVertex::parse(words);
+    world::Declaration native;
+    assert(bound && bound->key==key && native.bind(words,*bound,map));
+    assert(native.buffers==1 && native.count==vs->count);
+    assert(ui::geometry(regs,native,read,batch) && batch.vertices.size()==16 && batch.indices[5]==3);
+    uint32_t raw;
+    std::memcpy(&raw,data.data()+addr+3*16,4);
+    assert(batch.vertices[0]==std::byteswap(raw));
+    ++seen;
+    if (n>128) ++wide;
+  }
+  std::fclose(f);
+  if (grids+terrain+models)
+    std::printf("PASS: camera trace with synthetic indices and data, grids=%u secondary=%u model layouts=%u effects=%u shadows=%u.\n",grids,terrain,models,effects,shadows);
+  assert(seen==98 && wide>0);
+  std::printf("PASS: %u actual vertex mappings, %u over 128 words, synthetic packed streams and camera selection.\n",seen,wide);
+}

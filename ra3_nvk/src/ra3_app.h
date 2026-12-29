@@ -4,17 +4,14 @@
 
 #pragma once
 
-#include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <utility>
-#include <vector>
 
 #include <rex/filesystem.h>
 #include <rex/rex_app.h>
@@ -26,7 +23,6 @@
 #if RA3_DEKO3D
 REXCVAR_DECLARE(bool, deko_compilar_solo_en_fondo);
 #endif
-#include <rex/filesystem/disc_image_extract.h>
 #include <rex/filesystem/first_launch.h>
 #include <rex/logging.h>
 
@@ -34,12 +30,14 @@ REXCVAR_DECLARE(bool, deko_compilar_solo_en_fondo);
 #include <rex/ui/switch_apm.h>
 #include <rex/ui/switch_keyboard.h>
 #include <switch.h>
-extern "C" void Ra3SpeicherPruefen(void);
+#include "../switch/host/include/rex/ra3_overlay.h"
+extern "C" bool Ra3SpeicherPruefen(void);
 extern "C" void RexSwitchPerfReport(int on);
 #endif
 
+#include "ra3_image.h"
 #include "ra3_optionen.h"
-#include "../switch/host/include/rex/ra3_sprache.h"
+#include "../switch/host/include/rex/ra3_startup.h"
 #include <rex/system/gpu_plugin.h>
 
 REXCVAR_DEFINE_STRING(ra3_grafik, "deko3d", "RA3", "Bildausgabe: deko3d oder any (Xbox-Nachbildung ueber NVK)")
@@ -48,14 +46,50 @@ REXCVAR_DEFINE_STRING(ra3_grafik, "deko3d", "RA3", "Bildausgabe: deko3d oder any
 class Ra3App : public rex::ReXApp {
  public:
   using rex::ReXApp::ReXApp;
+#if REX_PLATFORM_SWITCH
+  // OnShutdown runs before ReXApp::OnDestroy joins the guest and stops rendering.
+  // Keep the hook targets and the last RGBA image alive until both are finished.
+  ~Ra3App() override {
+    if (overlay_attached_) ra3::overlay::Detach();
+  }
+#endif
 
   static std::unique_ptr<rex::ui::WindowedApp> Create(
       rex::ui::WindowedAppContext& ctx) {
+    return std::unique_ptr<Ra3App>(new Ra3App(ctx, "ra3", Ra3Image()));
+  }
+
+  bool SetupEnvironment() override {
 #if REX_PLATFORM_SWITCH
-    Ra3SpeicherPruefen();
+    if (!Ra3SpeicherPruefen()) return false;
 #endif
-    return std::unique_ptr<Ra3App>(new Ra3App(ctx, "ra3",
-        PPCImageConfig));
+    BootStep("01 game folder");
+    if (!rex::ReXApp::SetupEnvironment()) return BootFailure();
+    // OnConfigurePaths already displayed the localized installation error.
+    return sprache_ != nullptr;
+  }
+
+  bool SetupPresentation() override {
+    BootStep("03 graphics and shader catalog");
+    return rex::ReXApp::SetupPresentation() || BootFailure();
+  }
+
+  bool ConstructRuntime(const rex::PathConfig& paths) override {
+    BootStep("04 Xbox runtime");
+    return rex::ReXApp::ConstructRuntime(paths) || BootFailure();
+  }
+
+  void OnLoadXexImage(std::string&) override { BootStep("05 game executable"); }
+  void OnPostLoadXexImage() override { BootStep("06 game heap"); }
+  void OnPostSetup() override { BootStep("07 runtime ready"); }
+  void OnPreLaunchModule() override {
+    BootStep("08 main thread preparation");
+    preparing_thread_ = true;
+  }
+  void OnPostLaunchModule(rex::system::XThread*) override {
+    // The SDK calls Resume() after this hook. This does not confirm execution.
+    preparing_thread_ = false;
+    BootStep("09 main thread prepared");
   }
 
   // Optionsmenü des Spiels: Minus + Plus (Select + Start) halten, auf dem PC F2.
@@ -68,25 +102,27 @@ class Ra3App : public rex::ReXApp {
   }
   bool IsAppMenuOpen() const override { return optionen_ && optionen_->MenueOffen(); }
   void OnShutdown() override {
+    // The SDK quits the UI loop on a failed deferred PrepareModuleLaunch().
+    if (preparing_thread_) BootFailure();
     rex::ui::UnregisterBind("bind_ra3_optionen");
     optionen_.reset();
   }
 
   // Grafik: das Xenos-Plugin des SDK (Vulkan über NVK), derselbe Weg wie im Linux-Testbuild.
   void OnPostInitLogging() override {
+    if (!sprache_) {
+      REXLOG_ERROR("{}", daten_fehlen_);
+      return;
+    }
+    BootStep("02 profile and settings");
     if (!rex::cvar::HasNonDefaultValue("gpu_plugin")) {
       rex::cvar::SetFlagByName("gpu_plugin", "xenos");
     }
     // Das Spiel und seine Erfolge richten sich nach der Sprache des Xbox-Profils. Ein früher gespeicherter Wert in
     // ra3.toml darf der gewählten Fassung nicht widersprechen.
-    if (!daten_fehlen_.empty()) REXLOG_ERROR("{}", daten_fehlen_);
-    if (sprache_) {
-      rex::cvar::SetFlagByName("user_language", std::to_string(sprache_->xbox));
-      setenv("RA3_SPRACHE_AKTIV", sprache_->id, 1);  // für das Menü (ra3_menue.cpp)
-      REXLOG_INFO("Sprache: {}", sprache_->id);
-    } else if (!rex::cvar::HasNonDefaultValue("user_language")) {
-      rex::cvar::SetFlagByName("user_language", "3");
-    }
+    rex::cvar::SetFlagByName("user_language", std::to_string(sprache_->xbox));
+    setenv("RA3_SPRACHE_AKTIV", sprache_->id, 1);  // für das Menü (ra3_menue.cpp)
+    REXLOG_INFO("Sprache: {}", sprache_->id);
 #if REX_PLATFORM_SWITCH
     RexSwitchPerfReport(REXCVAR_GET(log_enabled));  // rex_perfil.log
     // Sparsame Vorgaben für die Switch; ra3.toml kann sie überschreiben.
@@ -118,6 +154,10 @@ class Ra3App : public rex::ReXApp {
   void OnPreSetup(rex::RuntimeConfig& config) override {
     // Eine früher gespeicherte kleinere Auflösung gilt nur für NVK: die deko3D-Ausgabe zeichnet immer 1280 x 720.
     if (REXCVAR_GET(ra3_grafik) == "deko3d") {
+#if REX_PLATFORM_SWITCH
+      overlay_attached_ = ra3::overlay::Attach(config_path(), rex::filesystem::GetExecutableFolder());
+      if (!overlay_attached_) REXLOG_ERROR("Display menu unavailable, check the shared font and input hooks");
+#endif
       rex::cvar::SetFlagByName("ra3_breite", "1280");
       rex::cvar::SetFlagByName("ra3_hoehe", "720");
     }
@@ -128,19 +168,8 @@ class Ra3App : public rex::ReXApp {
     }
   }
 
-  // The game's files, when --game_data_root is not given. Searched next to the
-  // executable, in this order:
-  //   1. on the Switch, an .iso there and no complete game/ folder: the disc is copied into game/ first
-  //      (rex/filesystem/first_launch.h; the Switch cannot read a 7 GB image in place)
-  //   2. a game_root/ or game/ folder with the extracted disc (sdmc:/ra3-nx/game/ on the Switch).
-  //      Before the folder itself: the old port left a lone default.xex beside its NRO, without the maps.
-  //      A game/ whose copy has not finished (game/.extracting) does not count.
-  //      The language versions (ra3_sprache.h) also live in games/<name>/ here or one level up, on the Switch
-  //      sdmc:/switch/games/<name>/; the menu's choice (ra3_sprache) decides, else English, else the first one found.
-  //   3. the folder itself, if it holds default.xex
-  //   4. elsewhere than the Switch, an .iso, the first in alphabetical order
-  // Left empty if none is found: the SDK then says what is missing. Runs before
-  // the config file is read, as in nfsmw (see nfsmw_pal/src/nfsmw_app.h).
+  // Validate a requested root in isolation. Otherwise prefer a complete installed
+  // language before offering to extract a local disc on the Switch.
   void OnConfigurePaths(rex::PathConfig& paths) override {
     // No shader compiled on the spot (it held the ring thread for seconds): before the config file is read, so
     // ra3.toml can still change it.
@@ -148,53 +177,24 @@ class Ra3App : public rex::ReXApp {
     REXCVAR_SET(deko_compilar_solo_en_fondo, true);
 #endif
     REXCVAR_SET(log_single_file, true);  // jeder Start überschreibt die Protokolle, der vorige bleibt als _vorher
-    if (!paths.game_data_root.empty()) {
-      return;
-    }
-    std::error_code ec;
     const auto folder = rex::filesystem::GetExecutableFolder();
-    if (folder.empty() || !std::filesystem::is_directory(folder, ec)) {
-      return;
-    }
+    auto startup = ra3::ResolveStartup(folder, paths.config_path, paths.game_data_root);
 #if REX_PLATFORM_SWITCH
-    static constexpr std::string_view kSkip[] = {"$SystemUpdate"};
-    const rex::filesystem::first_launch::Options first_launch{"RED ALERT 3", "game", kSkip};
-    if (auto extracted = rex::filesystem::first_launch::ExtractIfNeeded(folder, first_launch); !extracted.empty()) {
-      paths.game_data_root = extracted;
-      return;
+    std::error_code ec;
+    if (!startup.selected && paths.game_data_root.empty() && std::filesystem::is_directory(folder, ec)) {
+      static constexpr std::string_view kSkip[] = {"$SystemUpdate"};
+      const rex::filesystem::first_launch::Options first_launch{"RED ALERT 3", "game", kSkip};
+      const auto extracted = rex::filesystem::first_launch::ExtractIfNeeded(folder, first_launch);
+      if (!extracted.empty()) startup = ra3::ResolveStartup(folder, paths.config_path, extracted);
     }
 #endif
-    ra3::SetMenuLanguage(EinstellungLesen(paths.config_path, "ra3_menuesprache"));  // für die Meldung unten
-    const auto sprachen = ra3::FindLanguages(folder);
-    if (const auto data = SpracheWaehlen(sprachen, EinstellungLesen(paths.config_path, "ra3_sprache"))) {
-      sprache_ = data->language;
-      paths.game_data_root = data->folder;
+    if (startup.selected) {
+      sprache_ = startup.selected->language;
+      paths.game_data_root = startup.selected->folder;
       return;
     }
-    for (const auto& candidate : {folder / "game_root", folder / "game", folder}) {
-      if (std::filesystem::is_regular_file(candidate / "default.xex", ec) &&
-          !rex::filesystem::DiscExtractionUnfinished(candidate)) {
-        paths.game_data_root = candidate;
-        return;
-      }
-    }
-    std::vector<std::filesystem::path> isos;
-    for (const auto& e : std::filesystem::directory_iterator(folder, ec)) {
-      std::string ext = e.path().extension().string();
-      std::transform(ext.begin(), ext.end(), ext.begin(),
-                     [](unsigned char c) { return char(std::tolower(c)); });
-      if (ext == ".iso" && e.is_regular_file(ec)) {
-        isos.push_back(e.path());
-      }
-    }
-#if !REX_PLATFORM_SWITCH
-    if (!isos.empty()) {
-      paths.game_data_root = *std::min_element(isos.begin(), isos.end());
-      return;
-    }
-#endif
-    // Ohne Daten endet das Programm gleich. Der Grund kommt auf den Bildschirm und ins Protokoll.
-    daten_fehlen_ = ra3::MissingDataMessage(sprachen, folder);
+    paths.game_data_root.clear();
+    daten_fehlen_ = std::move(startup.error);
 #if REX_PLATFORM_SWITCH
     ErrorApplicationConfig meldung;
     if (R_SUCCEEDED(errorApplicationCreate(&meldung, daten_fehlen_.c_str(), nullptr))) errorApplicationShow(&meldung);
@@ -202,30 +202,32 @@ class Ra3App : public rex::ReXApp {
   }
 
  private:
-  // Die Einstellungen liest das SDK erst nach OnConfigurePaths; was vorher nötig ist, kommt von hier.
-  static std::string EinstellungLesen(const std::filesystem::path& config, const std::string& name) {
-    std::string wert;
-    std::ifstream datei(config);
-    for (std::string zeile; std::getline(datei, zeile);) {
-      if (!zeile.starts_with(name + " ")) continue;
-      const size_t a = zeile.find('"'), b = zeile.rfind('"');
-      if (a != std::string::npos && b > a) wert = zeile.substr(a + 1, b - a - 1);
+  // The SDK opens rex_stderr.log before constructing the app. Keep a short
+  // record even if startup stops before the standard logger is initialized.
+  void BootStep(const char* step) {
+    boot_step_ = step;
+    std::fprintf(stderr, "[RA3 boot] %s\n", step);
+    std::fflush(stderr);
+  }
+  bool BootFailure() const {
+    std::fprintf(stderr, "[RA3 boot] failed at %s\n", boot_step_);
+    std::fflush(stderr);
+#if REX_PLATFORM_SWITCH
+    const auto text = ra3::Tr("Start fehlgeschlagen bei {}", {boot_step_});
+    ErrorApplicationConfig error;
+    if (R_SUCCEEDED(errorApplicationCreate(&error, text.c_str(), "logs/rex/rex_stderr.log"))) {
+      errorApplicationShow(&error);
     }
-    return wert;
+#endif
+    return false;
   }
 
-  // Die gewünschte Sprachfassung, wenn ihre Daten vollständig sind, sonst die erste vollständige (Englisch zuerst).
-  static std::optional<ra3::LanguageData> SpracheWaehlen(const std::vector<ra3::LanguageData>& sprachen,
-                                                         const std::string& wunsch) {
-    std::optional<ra3::LanguageData> wahl;
-    for (const auto& data : sprachen) {
-      if (data.state != ra3::DataState::kReady) continue;
-      if (!wahl || wunsch == data.language->id) wahl = data;
-    }
-    return wahl;
-  }
-
+  const char* boot_step_ = "01 game folder";
+  bool preparing_thread_ = false;
   const ra3::Language* sprache_ = nullptr;
+#if REX_PLATFORM_SWITCH
+  bool overlay_attached_ = false;
+#endif
   std::string daten_fehlen_;
   std::unique_ptr<Ra3Optionen> optionen_;
 };

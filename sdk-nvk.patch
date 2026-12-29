@@ -728,6 +728,42 @@ diff -ruN b/src/core/logging.cpp n/src/core/logging.cpp
      sink->set_level(spdlog::level::trace);
      sink->set_pattern(config.file_pattern);
      g_file_sink = sink;
+diff -ruN b/src/core/threading_posix.cpp n/src/core/threading_posix.cpp
+--- b/src/core/threading_posix.cpp
++++ n/src/core/threading_posix.cpp
+@@ -1083,6 +1083,10 @@
+       cond_.notify_all();
+     }
+     if (is_current_thread) {
++#if defined(__SWITCH__)
++      // pthread_exit does not reach the normal return in ThreadStartRoutine.
++      RexSwitchUnregisterCurrentThread();
++#endif
+       pthread_exit(reinterpret_cast<void*>(exit_code));
+     } else {
+ #if REX_PLATFORM_ANDROID
+@@ -1506,5 +1510,9 @@
+ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
+-#if !REX_PLATFORM_ANDROID
++#if defined(__SWITCH__)
++  // Switch newlib returns ENOSYS for asynchronous cancellation. Publish the
++  // Horizon handle before WaitStarted can release the creating thread.
++  RexSwitchRegisterCurrentThread();
++#elif !REX_PLATFORM_ANDROID
+   if (pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, nullptr) != 0) {
+     assert_always();
+   }
+@@ -1556,6 +1564,9 @@
+     thread->handle_.cond_.notify_all();
+   }
+-
++
++#if defined(__SWITCH__)
++  RexSwitchUnregisterCurrentThread();
++#endif
+   current_thread_ = nullptr;
+   current_thread_condition_ = nullptr;
+   return nullptr;
 diff -ruN b/src/graphics/CMakeLists.txt n/src/graphics/CMakeLists.txt
 --- b/src/graphics/CMakeLists.txt	2026-10-30 07:11:50.000000000 +0000
 +++ n/src/graphics/CMakeLists.txt	2026-12-23 20:18:28.300212080 +0000
@@ -781,6 +817,21 @@ diff -ruN b/src/graphics/command_processor.cpp n/src/graphics/command_processor.
          }
          rex::thread::SyncMemory();
          ReturnFromWait();
+@@ -1440,7 +1453,14 @@
+           xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type);
+       draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
+                                  is_indexed ? &index_buffer_info : nullptr, major_mode_explicit);
++#if REX_PLATFORM_SWITCH
++      // The backend reports distinct states. Avoid synchronous SD writes for every rejected point.
++      static thread_local uint32_t failures = 0;
++      if (!draw_succeeded && (++failures <= 16 || (failures & 4095) == 0)) {
++        REXGPU_ERROR("Rejected GPU draw count: {}", failures);
++#else
+       if (!draw_succeeded) {
++#endif
+         auto vgt_output_path_cntl = register_file_->Get<reg::VGT_OUTPUT_PATH_CNTL>();
+         auto vgt_hos_cntl = register_file_->Get<reg::VGT_HOS_CNTL>();
+         auto rb_modecontrol = register_file_->Get<reg::RB_MODECONTROL>();
 diff -ruN b/src/graphics/pipeline/shader/spirv_translator.cpp n/src/graphics/pipeline/shader/spirv_translator.cpp
 --- b/src/graphics/pipeline/shader/spirv_translator.cpp	2026-10-30 07:11:50.000000000 +0000
 +++ n/src/graphics/pipeline/shader/spirv_translator.cpp	2026-12-23 19:57:03.984728343 +0000
@@ -3865,3 +3916,26 @@ diff -ruN b/src/ui/vulkan/vulkan_presenter.cpp n/src/ui/vulkan/vulkan_presenter.
  elseif(WIN32)
      option(REXGLUE_USE_D3D12  "Enable D3D12 graphics backend" ON)
      option(REXGLUE_USE_VULKAN "Enable Vulkan graphics backend" OFF)
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+--- a/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_threading.cpp
+@@ -392,4 +392,19 @@
+ u32 NtYieldExecution_entry() {
++#if REX_PLATFORM_SWITCH
++  // Tight movie job waits can spend most of a Switch core yielding only to
++  // equal-priority peers. Back off briefly on bursts, never on isolated yields.
++  static thread_local int64_t last_us = 0;
++  static thread_local unsigned consecutive = 0;
++  const auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
++      std::chrono::steady_clock::now().time_since_epoch()).count();
++  if (now_us - last_us >= 60) consecutive = 0;
++  last_us = now_us;
++  if (++consecutive >= 5) {
++    consecutive = 0;
++    rex::thread::Sleep(std::chrono::microseconds(100));
++    return X_STATUS_SUCCESS;
++  }
++#endif
+   rex::thread::MaybeYield();
+   return X_STATUS_SUCCESS;
+ }

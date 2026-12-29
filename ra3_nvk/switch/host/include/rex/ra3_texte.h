@@ -2,6 +2,7 @@
 // die Angaben ersetzt. Welche Sprache gilt, sagt die CVar ra3_menuesprache (Vorgabe Englisch).
 #pragma once
 
+#include <atomic>
 #include <cstring>
 #include <initializer_list>
 #include <string>
@@ -17,12 +18,13 @@ struct MenuLanguage {
 inline constexpr MenuLanguage kMenuLanguages[] = {{"en", "English"},  {"de", "Deutsch"},  {"es", "Español"},
                                                   {"fr", "Français"}, {"it", "Italiano"}, {"ru", "Русский"}};
 inline constexpr int kMenuLanguageCount = int(sizeof(kMenuLanguages) / sizeof(kMenuLanguages[0]));
-inline int g_menu_language = 0;
+// Input changes this while the save-name dialog can read it on another thread.
+inline std::atomic<int> g_menu_language{0};
 
 inline void SetMenuLanguage(std::string_view id) {
-  g_menu_language = 0;
   for (int i = 0; i < kMenuLanguageCount; i++)
-    if (id == kMenuLanguages[i].id) g_menu_language = i;
+    if (id == kMenuLanguages[i].id) { g_menu_language = i; return; }
+  g_menu_language = 0;
 }
 
 // de, en, es, fr, it, ru
@@ -303,6 +305,8 @@ inline constexpr const char* kTexts[][6] = {
      "Placez les données par exemple dans {} ou {}. default.xex, les fichiers .cfg et le dossier Data vont directement dedans.",
      "Metti i dati per esempio in {} o {}. default.xex, i file .cfg e la cartella Data vanno direttamente all'interno.",
      "Положите данные, например, в {} или {}. Прямо внутри должны лежать default.xex, файлы .cfg и папка Data."},
+    {"Start fehlgeschlagen bei {}", "Startup failed at {}", "Error de inicio en {}", "Échec du démarrage à l’étape {}",
+     "Avvio non riuscito alla fase {}", "Ошибка запуска на этапе {}"},
     {"Name des Spielstands", "Name of the saved game", "Nombre de la partida", "Nom de la sauvegarde",
      "Nome del salvataggio", "Имя сохранения"},
 };

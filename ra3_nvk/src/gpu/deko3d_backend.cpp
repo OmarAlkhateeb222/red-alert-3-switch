@@ -1,0 +1,542 @@
+#include "deko3d_backend.h"
+#include <cstdio>
+#include <chrono>
+
+extern "C" const char* RexSwitchLogDir(void);
+
+namespace ra3::gpu {
+static_assert(!std::is_abstract_v<DekoIndexedProcessor>);
+
+// Two bounded samples alongside the layer images. Only keep the mesh inputs
+// and projection needed for a PC replay. No texture or movie data.
+static void traceGrid(std::vector<uint32_t>& trace,const IndexedUpload& src,const frame::State& state) {
+  if (trace.size()>128*1024 || src.indices.size()>1536) return;
+  auto append=[&](const void* data,size_t bytes) {
+    const size_t pos=trace.size();
+    trace.resize(pos+(bytes+3)/4,0);
+    std::memcpy(trace.data()+pos,data,bytes);
+  };
+  trace.push_back(0x31473352u);
+  trace.push_back(uint32_t(src.indices.size()));
+  append(state.system.data(),8*4);
+  append(src.vertexConstants.data()+119*4,16*4);
+  append(src.vertices.data(),src.vertices.size()*4);
+  append(src.indices.data(),src.indices.size()*2);
+}
+
+static void saveTrace(std::vector<uint32_t>& trace,unsigned frame) {
+  if (trace.empty()) return;
+  const char* dir=RexSwitchLogDir();
+  if (dir && *dir) {
+    const auto path=std::string(dir)+"ra3-grid-"+std::to_string(frame)+".bin";
+    if (auto* f=std::fopen(path.c_str(),"wb")) {
+      const bool ok=std::fwrite(trace.data(),4,trace.size(),f)==trace.size();
+      if (std::fclose(f) || !ok) std::fprintf(stderr,"[RA3 grid] incomplete sample\n");
+    }
+  }
+  trace.clear();
+}
+
+static void saveIntro(const screen::IntroTiming& intro) {
+  const char* dir=RexSwitchLogDir();
+  if (!dir || !*dir) return;
+  if (auto* f=std::fopen((std::string(dir)+"ra3-intro.log").c_str(),"wb")) {
+    std::fprintf(f,"elapsed_ms=%llu\nsecond flips changed\n",(unsigned long long)intro.elapsed);
+    for (size_t i=0;i<intro.seconds.size() && i<=intro.elapsed/1000;++i)
+      std::fprintf(f,"%zu %u %u\n",i,intro.seconds[i].flips,intro.seconds[i].changes);
+    std::fclose(f);
+  }
+}
+
+DekoIndexedProcessor::DekoIndexedProcessor(rex::graphics::GraphicsSystem* system,
+                                           rex::system::KernelState* kernel,IndexedShaders&& shaders,
+                                           std::vector<ProgramPair>&& names)
+    : IndexedDrawProcessor(system,kernel),programs(std::move(names)) {
+  shaders_=std::move(shaders);
+}
+
+bool DekoIndexedProcessor::SetupContext() {
+  if (opened) return false;
+  reportedSwapError=false;
+  reportedDraw=reportedPresent=false;
+  swaps=images=movies=seenCount=0;
+  intro={};
+  video.reset();
+  repeats=padding=0;
+  masked=details=0;
+  rejectedGrids=0;
+  light={};
+  pacing={};
+  // Full target readbacks and SD writes can stall the render thread.
+  // Check once per launch, outside the drawing loop.
+  traceLayers=false;
+  if (const char* dir=RexSwitchLogDir();dir && *dir) {
+    if (auto* f=std::fopen((std::string(dir)+"ra3-layers.flag").c_str(),"rb")) {
+      traceLayers=true;
+      std::fclose(f);
+    }
+  }
+  std::fprintf(stderr,"[RA3 boot] layer tracing=%u\n",unsigned(traceLayers));
+  uploads=lightUpdates=infantry=colored=maskMisses=0;
+  colorCount=infantryFrames=0;
+  haveInfantry=false;
+  gridTrace.clear();
+  haveWriteMask=haveDetails=haveModels=false;
+  scene=overlay::SceneView::All;
+  reportedGrid=sampled=false;
+  uiDraws=uiFrames=cacheHits=uiMiss=0;
+  haveUi=haveWorld=false;
+  lastTick=0;
+  terrainDraws=modelDraws=worldFrames=shadowDraws=effects=0;
+  waterDraws=waterFallbacks=trackDraws=0;
+  pending.reset();
+  opened=output.Open(programs,stream);
+  if (!opened) {
+    std::fprintf(stderr,"[RA3 boot] GPU context failed to open\n");
+    stream.close();
+    output.Close();
+  }
+  return opened;
+}
+
+void DekoIndexedProcessor::ShutdownContext() {
+  if (!opened) return;
+  opened=false;
+  pending.reset();
+  active_vertex_shader_=nullptr;
+  active_pixel_shader_=nullptr;
+  shaders_.invalidateAddresses();
+  layouts.clear();
+  scratch={};
+  output.Flush();
+  for (auto& atlas:atlases) atlas={};
+  stream.close();
+  output.Close();
+}
+
+const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>& material) {
+  const auto& regs=*register_file_;
+  auto read=[&](uint32_t a,size_t n){return mapPhysicalRead(*memory_,a,n);};
+  const IndexedOutput::WorldProgram* program=nullptr;
+  world::Declaration native;
+  std::optional<frame::State> state;
+  uint32_t id=0;
+  // LiveBatch copies the input before returning. Retain vector capacity.
+  auto& src=scratch;
+  if (material) {
+    using View=overlay::SceneView;
+    if ((scene==View::NoEffects && material->effect()) ||
+        (scene==View::ModelsOnly && material->terrain()) ||
+        (scene==View::GroundOnly && !(material->pass==world::Pass::Ground)) ||
+        (scene==View::NoDetails && material->overlay()) ||
+        (scene==View::NoFoliage && (material->cutout || pixelKey_==0xF4CDD1BFDF1562D9ull))) return "hidden";
+    state=world::camera(regs,material->pass);
+    if (!state) return "offscreen";
+    if (scene==View::DoubleSided) state->raster.cull=RasterOptions::Cull::None;
+    if (scene==View::NoGroundDepth && material->terrain()) state->raster.depthWrite=false;
+    auto found=layouts.find(vertexKey_);
+    if (found!=layouts.end() && found->second.words==vertexWords_) {
+      program=found->second.program;
+      native=found->second.declaration;
+    } else {
+      const auto vs=GenericVertex::parse(vertexWords_);
+      if (!vs) return "parse";
+      program=output.LookupWorld(*vs);
+      if (!program) return "shader";
+      if (!native.bind(vertexWords_,*vs,std::span(program->map).first(2*program->count))) return "layout";
+      native.tileGrid=vs->key==world::tileShader;
+      native.vertexProgram=vs->key;
+      if (layouts.size()<128) layouts.emplace(vertexKey_,Layout{vertexWords_,program,native});
+    }
+    if (native.tileGrid!=(material->pass==world::Pass::Ground)) return "terrain-pair";
+    const bool ocean=native.vertexProgram==world::oceanVertex || native.vertexProgram==world::oceanNoFetch;
+    if (ocean!=material->water()) return "water-pair";
+    if (ocean) {
+      state->system[52]=float(worldFrames%1800)*0.0034906585f;
+      const unsigned ps=regs.Get<screen::reg::SQ_PS_CONST>().base;
+      if (ps<=256) {
+        using namespace rex::graphics;
+        const auto* c=&regs[XE_GPU_REG_SHADER_CONSTANT_000_X+4*ps];
+        std::memcpy(state->system.data()+56,c+4*123,16);  // eye position
+        std::memcpy(state->system.data()+60,c+4*5,16);    // directional light
+      }
+    } else if (material->pass==world::Pass::Tracks) {
+      // Only the sRGB track variant raises sampled RGB to pixel c255.x.
+      state->system[11]=pixelKey_==world::spritePixel ? 2.2f : 1.f;
+    }
+    if (!ui::geometry(regs,native,read,src,material->effect() || ocean,false,material->strips())) return "mesh";
+    if (material->terrain() || (ocean && light.reuse())) light.terrain(src.vertexConstants);
+    if (native.tileGrid && !reportedGrid) {
+      const auto c=[&](unsigned n,unsigned lane){return std::bit_cast<float>(src.vertexConstants[4*n+lane]);};
+      std::fprintf(stderr,"[RA3 grid] first=%u span=%u c86=%g,%g c108=%g,%g c127=%g z=%g,%g func=%u write=%u\n",
+          src.vertices.back(),unsigned(*std::max_element(src.indices.begin(),src.indices.end())),
+          c(86,0),c(86,3),c(108,2),c(108,3),c(127,0),state->system[2],state->system[6],
+          unsigned(state->raster.depthFunc),unsigned(state->raster.depthWrite));
+      reportedGrid=true;
+      for (unsigned i:{0u,1u,17u,288u}) {
+        const auto* pos=src.vertices.data()+world::cellWords+3*i;
+        std::fprintf(stderr,"[RA3 corner] id=%u xyh=%d,%d,%d scale=%d swizzle=%d,%d,%d\n",
+                     i,int(int16_t(pos[0]>>16)),int(int16_t(pos[0])),int(int16_t(pos[1]>>16)),
+                     int(int16_t(src.vertices[4])),native.attr[5].swizzle[0],native.attr[5].swizzle[1],
+                     native.attr[5].swizzle[2]);
+      }
+    }
+    if (native.tileGrid) {
+      if (traceLayers && (worldFrames==320 || worldFrames==1500)) traceGrid(gridTrace,src,*state);
+      if (!terrain::expand(src.vertices,src.indices)) {
+        if (!rejectedGrids++) std::fprintf(stderr,"[RA3 grid] invalid topology first=%u indices=%u first six=%u,%u,%u,%u,%u,%u\n",
+            src.vertices.back(),unsigned(src.indices.size()),src.indices[0],src.indices[1],src.indices[2],
+            src.indices.size()>=6 ? src.indices[3] : 0u,src.indices.size()>=6 ? src.indices[4] : 0u,
+            src.indices.size()>=6 ? src.indices[5] : 0u);
+        return "grid";
+      }
+    }
+    if (material->shadow() && !material->cutout) state->system[8]=0.f;
+    if (material->cutout && !state->system[8]) {
+      state->system[8]=1.f; state->system[9]=6.f; state->system[10]=.45f;
+    }
+  } else {
+    auto layout=shaders_.match(active_vertex_shader(),active_pixel_shader());
+    if (!layout || !layout->id || layout->id>programs.size() || !layout->declaration ||
+        programs[layout->id-1].vertex!=ui::render2D) return "pair";
+    id=layout->id;
+    state=ui::state(regs);
+    if (!state) return "viewport";
+    if (!ui::geometry(regs,*layout->declaration,read,src)) return "vertices";
+  }
+  // Some UI draws write only to stencil. A mask rectangle must never
+  // become a visible quad. Allow for streams that omit the mask entirely.
+  if (state->raster.writeMask) haveWriteMask=true;
+  else if (!haveWriteMask) state->raster.writeMask=15;
+  else if (!material) { ++masked; return "masked"; }
+  // In particular, an opaque depth draw must not evict a color map by
+  // fetching its unused t0. Keep both color and team mask pinned for the draw.
+  auto acquire=[&](unsigned index,LiveTexture* pinned,LiveTexture* other=nullptr)->LiveTexture* {
+    const auto tf=ui::atlasKey(regs.GetTextureFetch(index));
+    using F=screen::Format;
+    const bool bc=tf.format==F::k_DXT1 || tf.format==F::k_DXT2_3 || tf.format==F::k_DXT4_5;
+    if (!tf.base_address || tf.type!=screen::xe::FetchConstantType::kTexture) return nullptr;
+    LiveTexture* slot=nullptr;
+    for (auto& e:atlases) {
+      if (&e==pinned || &e==other) continue;
+      if (e.source.descriptor.base_address==tf.base_address) { slot=&e; break; }
+      if (!slot || e.source.used<slot->source.used) slot=&e;
+    }
+    if (!slot) return nullptr;
+    src.rgba.clear();
+    const bool cube=index==4 && material && material->water();
+    if (!((bc || cube) && slot->storage && slot->checked==swaps+1 &&
+          !std::memcmp(&tf,&slot->source.descriptor,sizeof(tf)))) {
+      const bool resident=bool(slot->storage);
+      if (cube ? !slot->source.oceanCube(tf,read,src,resident)
+               : !slot->source.prepare(tf,read,src,resident,bc)) return nullptr;
+    }
+    if (!src.rgba.empty()) {
+      if (!material && tf.format==F::k_DXT4_5 && tf.swizzle==screen::xe::XE_GPU_TEXTURE_SWIZZLE_RGBA)
+        padding+=ui::clearPadding(src.rgba);
+      auto retire=[&](LiveTexture& entry) {
+        if (entry.storage && entry.lastBatch==output.Batches() && !output.Flush()) return false;
+        entry.storage={};
+        return true;
+      };
+      if (!retire(*slot)) return nullptr;
+      size_t total=src.rgba.size()*4;
+      for (auto& e:atlases) total+=e.cost();
+      while (total>128u*1024*1024) {
+        LiveTexture* oldest=nullptr;
+        for (auto& e:atlases)
+          if (&e!=slot && &e!=pinned && &e!=other && e.source.used && (!oldest || e.source.used<oldest->source.used)) oldest=&e;
+        if (!oldest) return nullptr;
+        total-=oldest->cost();
+        if (!retire(*oldest)) return nullptr;
+        *oldest={};
+      }
+      if (!output.Upload(*slot,src.rgba)) { *slot={}; return nullptr; }
+      ++uploads;
+    }
+    slot->checked=swaps+1;
+    slot->source.used=uiDraws+1;
+    return slot;
+  };
+  LiveTexture *slot=nullptr,*mask=nullptr,*sky=nullptr;
+  const auto beforeUploads=uploads;
+  if (!material || !material->solidShadow()) {
+    slot=acquire(material ? material->texture : 0,nullptr);
+    if (!slot && !(material && material->water())) return "atlas";
+  }
+  const bool soldier=material && material->pass==world::Pass::Infantry;
+  const bool team=material && material->pass==world::Pass::Team;
+  const bool recolor=(soldier || team) && world::recolor(*state);
+  if (team && recolor) {
+    mask=acquire(5,slot);
+    if (!mask) ++maskMisses;
+  } else if (material && material->water() && slot) {
+    mask=acquire(6,slot);
+    sky=acquire(4,slot,mask);
+    if (!waterDraws) for (unsigned index:{4u,6u,16u}) {
+      const auto t=regs.GetTextureFetch(index);
+      std::fprintf(stderr,"[RA3 ocean] t%u %08x %08x %08x %08x %08x %08x\n",
+          index,t.dword_0,t.dword_1,t.dword_2,t.dword_3,t.dword_4,t.dword_5);
+    }
+  }
+  if (traceLayers && (soldier || team) && colorCount<teamColors.size()) {
+    const auto* c=state->system.data()+52;
+    const auto texture=uint32_t(slot->source.descriptor.base_address);
+    std::array<uint32_t,5> key{texture,unsigned(soldier)*2+unsigned(recolor)};
+    if (recolor) std::memcpy(key.data()+2,c,12);
+    const auto end=teamColors.begin()+colorCount;
+    if (std::find(teamColors.begin(),end,key)==end) {
+      teamColors[colorCount++]=key;
+      std::fprintf(stderr,"[RA3 color] frame=%u infantry=%u b128=%u c0=%.3f,%.3f,%.3f diffuse=%x mask=%x skin=%g\n",
+          worldFrames,unsigned(soldier),unsigned(recolor),c[0],c[1],c[2],texture,
+          mask ? unsigned(mask->source.descriptor.base_address) : 0u,std::bit_cast<float>(src.vertexConstants[127*4]));
+    }
+  }
+  const bool inspect=traceLayers && (worldFrames==320 || worldFrames==1500);
+  if (inspect && material && !material->shadow() && light.ground && !haveDetails && !haveModels && !(material->pass==world::Pass::Ground))
+    output.SampleLayer("base",worldFrames);
+  if (inspect && material && !material->shadow() && haveDetails && !haveModels && !material->terrain())
+    output.SampleLayer("detail",worldFrames);
+  if (!material && haveWorld && !sampled && inspect) {
+    output.SampleLayer("before-ui",worldFrames);
+    sampled=true;
+  }
+  if (!output.DrawLayer(id,*state,src,slot,mask,!haveUi,program,program ? &native : nullptr,
+                       material ? &*material : nullptr,sky)) {
+    output.Flush();
+    return "submit";
+  }
+  if (mask) mask->lastBatch=output.Batches();
+  if (sky) sky->lastBatch=output.Batches();
+  ++uiDraws;
+  if (beforeUploads==uploads) ++cacheHits;
+  if (material && material->shadow()) {
+    if (!light.rendered) ++lightUpdates;
+    light.rendered=true;
+    ++shadowDraws;
+    return "shadow";
+  }
+  if (soldier) { ++infantry; haveInfantry=true; }
+  if (recolor && (soldier || mask)) ++colored;
+  haveUi=true;
+  if (!material) return "ui";
+  if (material->pass==world::Pass::Tracks) { ++trackDraws; return "tracks"; }
+  if (material->water()) {
+    haveWorld=true;
+    ++waterDraws;
+    if (!slot) ++waterFallbacks;
+    return slot ? "ocean" : "ocean-fallback";
+  }
+  if (material->effect()) { ++effects; return "effect"; }
+  haveWorld=true;
+  light.ground|=(material->pass==world::Pass::Ground);
+  haveDetails|=material->overlay();
+  haveModels|=!material->terrain();
+  if (material->overlay()) ++details;
+  if (material->terrain()) { ++terrainDraws; return "terrain"; }
+  ++modelDraws;
+  return "model";
+}
+
+bool DekoIndexedProcessor::CaptureScreen(rex::graphics::xenos::PrimitiveType primitive,
+                                         uint32_t count,bool indexed,bool explicitMode) {
+  if (!opened) return false;
+  const auto& regs=*register_file_;
+  const bool full=screen::candidate(regs,primitive,count,indexed,explicitMode);
+  uint64_t vsKey=0;
+  if (pixelKey_==world::spritePixel || pixelKey_==screen::bootPixel) {
+    const auto it=layouts.find(vertexKey_);
+    if (it!=layouts.end() && it->second.words==vertexWords_) vsKey=it->second.declaration.vertexProgram;
+    else if (const auto vs=GenericVertex::parse(vertexWords_)) vsKey=vs->key;
+  }
+  const auto material=world::material(pixelKey_,vsKey);
+  const bool strips=material && material->strips();
+  const bool extended=strips || pixelKey_==world::spritePixel;
+  const bool triangles=ui::candidate(regs,primitive,count,indexed,explicitMode,extended,strips);
+  if (!full && !triangles && !strips) return false;
+  bool captured=false;
+  const char* result="other";
+  if (full && !extended && (pixelKey_==screen::videoPixel || primitive==screen::xe::PrimitiveType::kQuadList)) {
+    captured=pending.capture(regs,pixelKey_,[&](uint32_t a,size_t n) {
+      return mapPhysicalRead(*memory_,a,n);
+    });
+    result=captured ? "screen" : "texture";
+  } else if (triangles && pending.source==screen::Source::None) {
+    // Don't decode meshes, textures or diagnostic signatures for redundant
+    // shadow draws. The main camera rebuilds its own depth from color draws.
+    if (material && material->shadow()) {
+      const auto br=regs.Get<screen::reg::PA_SC_WINDOW_SCISSOR_BR>();
+      if (light.reuse() || scene==overlay::SceneView::NoShadows ||
+          br.br_x!=world::shadowSize || br.br_y!=world::shadowSize) return true;
+    }
+    const auto before=uiDraws;
+    result=DrawLayer(material);
+    captured=uiDraws!=before || !std::strcmp(result,"hidden") || !std::strcmp(result,"masked");
+    if (!captured) ++uiMiss;
+  } else if (strips) result=triangles ? "pending" : "primitive";
+  else return false;
+  if (!traceLayers && !strips) return captured;
+  const auto tf=regs.GetTextureFetch(0);
+  const auto signature=pixelKey_^std::rotl(vertexKey_,17)^(uint64_t(tf.dword_2)<<16)^
+                       (uint64_t(tf.format)<<4)^uint64_t(indexed)^(uint64_t(captured)<<63)^(uint64_t(primitive)<<8);
+  auto end=seen.begin()+seenCount;
+  if (seenCount<seen.size() && std::find(seen.begin(),end,signature)==end) {
+    seen[seenCount++]=signature;
+    const auto parsed=GenericVertex::parse(vertexWords_);
+    std::fprintf(stderr,"[RA3 draw] %s %u vs=%016llx key=%016llx ps=%016llx result=%s\n",
+                 indexed ? "dma" : "auto",unsigned(count),(unsigned long long)vertexKey_,
+                 (unsigned long long)(parsed ? parsed->key : 0),(unsigned long long)pixelKey_,result);
+    std::fprintf(stderr,"[RA3 draw] t0 %08x %08x %08x %08x %08x %08x\n",
+                 tf.dword_0,tf.dword_1,tf.dword_2,tf.dword_3,tf.dword_4,tf.dword_5);
+    if (const auto& m=material) {
+      const auto t=regs.GetTextureFetch(m->texture);
+      std::fprintf(stderr,"[RA3 material] t%u %08x %08x %08x %08x %08x %08x z=%x\n",
+                   unsigned(m->texture),t.dword_0,t.dword_1,t.dword_2,t.dword_3,t.dword_4,t.dword_5,
+                   regs.Get<screen::reg::RB_DEPTHCONTROL>().value);
+      if (strips) std::fprintf(stderr,"[RA3 %s] primitive=%u count=%u result=%s\n",
+          m->water() ? "water" : "tracks",unsigned(primitive),count,result);
+    }
+    if (triangles && pixelKey_!=screen::videoPixel) {
+      using namespace rex::graphics;
+      std::fprintf(stderr,"[RA3 raster] mask=%x cull=%x depth=%x alpha=%x ref=%g\n",
+          regs.Get<reg::RB_COLOR_MASK>().value,regs.Get<reg::PA_SU_SC_MODE_CNTL>().value,
+          regs.Get<reg::RB_DEPTHCONTROL>().value,regs.Get<reg::RB_COLORCONTROL>().value,
+          regs.Get<float>(XE_GPU_REG_RB_ALPHA_REF));
+      std::fprintf(stderr,"[RA3 state] sc=%08x/%08x win=%08x/%08x vp=%.1f,%.1f,%.1f,%.1f blend=%08x base=%x dma=%08x\n",
+        regs.Get<reg::PA_SC_SCREEN_SCISSOR_TL>().value,regs.Get<reg::PA_SC_SCREEN_SCISSOR_BR>().value,
+        regs.Get<reg::PA_SC_WINDOW_SCISSOR_TL>().value,regs.Get<reg::PA_SC_WINDOW_SCISSOR_BR>().value,
+        regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE),regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE),
+        regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET),regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET),
+        regs.Get<reg::RB_BLENDCONTROL>().value,regs.Get<reg::VGT_INDX_OFFSET>().value,regs.Get<reg::VGT_DMA_SIZE>().value);
+      if (parsed) for (unsigned i=0;i<parsed->count;++i) {
+        const unsigned at=3*parsed->fetches[i].instruction;
+        const auto f=std::bit_cast<ucode::VertexFetchInstruction>(
+            std::array<uint32_t,3>{vertexWords_[at],vertexWords_[at+1],vertexWords_[at+2]});
+        const unsigned slot=f.fetch_constant_index();
+        const auto vf=regs.GetVertexFetch(slot);
+        std::fprintf(stderr,"[RA3 input] r%u mask=%x slot=%u type=%u words=%u fetch=%08x %08x %08x\n",
+            unsigned(f.dest()),unsigned(parsed->fetches[i].mask),slot,unsigned(vf.type),unsigned(vf.size),
+            vertexWords_[at],vertexWords_[at+1],vertexWords_[at+2]);
+      }
+    }
+    std::fflush(stderr);
+  }
+  return captured;
+}
+
+bool DekoIndexedProcessor::SubmitIndexed(uint32_t id,IndexedUpload&& upload) {
+  if (!opened || !register_file_) return false;
+  if (haveUi || !output.Draw(stream,id,*register_file_,upload)) return false;
+  if (!reportedDraw) {
+    std::fprintf(stderr,"[RA3 boot] first indexed draw, program %u\n",unsigned(id));
+    reportedDraw=true;
+  }
+  return true;
+}
+
+bool DekoIndexedProcessor::IssueCopy() {
+  return !haveUi && opened && register_file_ && memory_ && output.Copy(*register_file_,*memory_);
+}
+
+void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t height) {
+  if (!opened || !register_file_ || !memory_) return;
+  if (!gridTrace.empty()) saveTrace(gridTrace,worldFrames);
+  if (!output.Flush()) {
+    light={};
+    pacing.last=0;
+    output.EndShadowFrame();
+    std::fprintf(stderr,"[RA3 boot] batch flush failed\n");
+    pending.reset();
+    sampled=haveInfantry=haveDetails=haveModels=false;
+    video.reset();
+    haveUi=haveWorld=false;
+    return;
+  }
+  const auto kind=pending.source;
+  using namespace std::chrono;
+  bool presentedWorld=false;
+  if (kind!=screen::Source::Video) video.reset();
+  bool ok=false;
+  if (kind!=screen::Source::None && width==screen::width && height==screen::height) {
+    if (kind==screen::Source::Video) {
+      const bool menu=ra3::overlay::IsOpen();
+      const bool changed=!video.matches(pending);
+      if (!menu && !changed && video.held<4) {
+        ++video.held;
+        ++repeats;
+        ok=true;
+      } else {
+        ok=output.PresentMovie(pending);
+        if (ok && !menu) video.remember(pending);
+        else video.reset();
+      }
+      if (ok && !menu && !intro.saved)
+        intro.frame(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count(),changed);
+    } else ok=output.Present(pending.pixels,width,height);
+    if (ok && kind==screen::Source::Image && !images++)
+      std::fprintf(stderr,"[RA3 boot] first 720p image presented\n");
+    if (ok && kind==screen::Source::Video && !movies++)
+      std::fprintf(stderr,"[RA3 boot] first three-plane movie frame presented\n");
+  } else if (haveUi && width==screen::width && height==screen::height) {
+    if (traceLayers) {
+      if (haveInfantry && (++infantryFrames==90 || infantryFrames==450))
+        output.SampleLayer("infantry",infantryFrames);
+      if (sampled || (haveWorld && (worldFrames==320 || worldFrames==1500)))
+        output.SampleLayer("world+ui",worldFrames);
+      else if (!haveWorld && (uiFrames==300 || uiFrames==800 || uiFrames==1200))
+        output.SampleLayer("menu",uiFrames);
+    }
+    ok=output.PresentUi();
+    if (ok && !haveWorld && intro.menu()) saveIntro(intro);
+    presentedWorld=ok && haveWorld;
+    if (presentedWorld) ++worldFrames;
+    if (ok && !uiFrames++) std::fprintf(stderr,"[RA3 boot] first Render2D frame presented\n");
+  } else {
+    video.reset();
+    ok=output.Swap(*register_file_,*memory_,front,width,height);
+  }
+  if (presentedWorld)
+    pacing.presented(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count(),light.rendered);
+  else pacing.last=0;
+  pending.reset();
+  sampled=false;
+  haveInfantry=haveDetails=haveModels=false;
+  const auto choice=overlay::CurrentScene();
+  if (!light.advance(ok && haveWorld && choice==scene &&
+                     scene!=overlay::SceneView::NoShadows && scene!=overlay::SceneView::FullShadows))
+    output.EndShadowFrame();
+  if (choice!=scene) {
+    pacing.last=0;
+    scene=choice;
+    std::fprintf(stderr,"[RA3 view] scene=%u at frame=%u\n",unsigned(scene),worldFrames);
+  }
+  haveUi=haveWorld=false;
+  if ((++swaps%60)==0 || swaps==1) {
+    const uint64_t now=duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+    std::fprintf(stderr,"[RA3 layers] frames=%u draws=%u hits=%u missed=%u interval_ms=%llu\n",
+                 uiFrames,uiDraws,cacheHits,uiMiss,(unsigned long long)(lastTick ? now-lastTick : 0));
+    std::fprintf(stderr,"[RA3 scene] frames=%u terrain=%u models=%u batches=%u padding=%u repeats=%u masked=%u details=%u bad_grid=%u effects=%u shadow=%u water=%u fallback=%u tracks=%u\n",
+                 worldFrames,terrainDraws,modelDraws,output.Batches(),padding,repeats,masked,details,rejectedGrids,effects,shadowDraws,
+                 waterDraws,waterFallbacks,trackDraws);
+    const auto& w=pacing.window;
+    std::fprintf(stderr,"[RA3 perf] uploads=%u lights=%u infantry=%u recolor=%u missing_masks=%u "
+                 "max_us=%llu ge50=%u ge100=%u light_n=%u light_us=%llu other_n=%u other_us=%llu\n",
+                 uploads,lightUpdates,infantry,colored,maskMisses,
+                 (unsigned long long)w.longest,w.over50,w.over100,w.lights,(unsigned long long)w.lightUs,
+                 w.others,(unsigned long long)w.otherUs);
+    pacing.window={};
+    lastTick=now;
+    const auto f=register_file_->GetTextureFetch(0);
+    std::fprintf(stderr,"[RA3 flip] swaps=%u images=%u video=%u front=%08x %08x %08x %08x %08x %08x\n",
+                 swaps,images,movies,f.dword_0,f.dword_1,f.dword_2,f.dword_3,f.dword_4,f.dword_5);
+    std::fflush(stderr);
+  }
+  if (ok && !reportedPresent) {
+    std::fprintf(stderr,"[RA3 boot] first front buffer presented (%ux%u)\n",unsigned(width),unsigned(height));
+    reportedPresent=true;
+  }
+  if (!ok && !reportedSwapError)
+    std::fprintf(stderr,"deko3d: failed front buffer %08x (%ux%u)\n",unsigned(front),unsigned(width),unsigned(height));
+  reportedSwapError=!ok;
+}
+}  // namespace ra3::gpu

@@ -2,9 +2,9 @@
 
 #include "generated/default/ra3_init.h"
 
-#include "ra3_app.h"
+#include "../../ra3_nvk/src/ra3_image.h"
 
-REX_DEFINE_APP(ra3, Ra3App::Create)
+rex::PPCImageInfo Ra3Image() { return PPCImageConfig; }
 
 // Prüft die Beweise aus flush_mode_flow.py: am PC läuft jede gestrichene Umschaltung noch als Vergleich mit.
 #include <atomic>

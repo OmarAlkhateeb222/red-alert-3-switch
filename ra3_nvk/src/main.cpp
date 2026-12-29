@@ -1,7 +1,9 @@
 // ra3 - ReXGlue Recompiled Project
 
-#include "generated/default/ra3_init.h"
+#include "ra3_image.h"
 
-#include "ra3_app.h"
+// The descriptor is defined by the generated translation unit. Keep it a
+// required link dependency even when cross-compiling the launcher on its own.
+extern const rex::PPCImageInfo PPCImageConfig;
 
-REX_DEFINE_APP(ra3, Ra3App::Create)
+rex::PPCImageInfo Ra3Image() { return PPCImageConfig; }

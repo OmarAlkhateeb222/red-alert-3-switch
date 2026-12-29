@@ -1,0 +1,211 @@
+#pragma once
+#include "indexed_stream.h"
+#include "world_draw.h"
+
+namespace ra3::gpu {
+// The texture storage can be shared by all draws in a batch. Retire all
+// references before replacing a cached image or reusing the upload arena.
+struct LiveTexture {
+  ui::Atlas source;
+  uint32_t checked=0,lastBatch=~0u;
+  dk::UniqueMemBlock storage;
+  dk::ImageDescriptor descriptor{};
+  size_t cost() {
+    return source.bytes.capacity()+(storage ? storage.getSize() : 0);
+  }
+};
+
+class LiveBatch {
+  static constexpr uint32_t capacity=12*1024*1024;
+  using Table=TranslatedDraw::Table;
+  // Descriptors have unique indices for the entire command list and are all
+  // populated before submit. Never overwrite a slot until the queue retires it.
+  static constexpr unsigned samplerOffset=Table::images*Table::count*sizeof(dk::ImageDescriptor);
+  static constexpr unsigned reserved=samplerOffset+Table::count*sizeof(dk::SamplerDescriptor);
+  static_assert(samplerOffset%DK_SAMPLER_DESCRIPTOR_ALIGNMENT==0 && reserved%256==0);
+  const dk::Image *color=nullptr,*depth=nullptr;
+  dk::Device device{};
+  dk::Queue queue{};
+  dk::UniqueMemBlock commands,data;
+  dk::UniqueCmdBuf cmd;
+  unsigned used=0,draws=0;
+  uint32_t submissions=0;
+
+  static uint32_t align(uint32_t n) { return (n+255u)&~255u; }
+  DkBufExtents put(const void* src,uint32_t size) {
+    const unsigned offset=used;
+    std::memcpy(static_cast<uint8_t*>(data.getCpuAddr())+offset,src,size);
+    used+=align(size);
+    return {data.getGpuAddr()+offset,size};
+  }
+  bool begin(unsigned bytes) {
+    if (bytes>capacity-reserved) return false;
+    if ((used+bytes>capacity || draws>=Table::count) && !flush()) return false;
+    if (!draws) {
+      used=reserved;
+      color=depth=nullptr;
+      cmd.clear();
+      cmd.addMemory(commands,0,commands.getSize());
+    }
+    return true;
+  }
+  static bool vertexLayout(const world::Declaration& decl,DkGpuAddr base,NativeVertices& out) {
+    using F=world::Format;
+    out.count=decl.count;
+    out.streams=decl.buffers;
+    for (unsigned i=0;i<decl.buffers;++i) {
+      auto& b=decl.streams[i];
+      out.buffers[i]={4*b.stride,0};
+      out.ranges[i]={base+4*b.start,4*b.words};
+    }
+    for (unsigned i=0;i<decl.count;++i) {
+      auto& a=decl.attr[i];
+      auto& v=out.attributes[i];
+      v.bufferId=a.stream;
+      v.offset=a.offset*4;
+      v.type=a.normalized ? (a.sign ? DkVtxAttribType_Snorm : DkVtxAttribType_Unorm)
+                          : (a.sign ? DkVtxAttribType_Sscaled : DkVtxAttribType_Uscaled);
+      switch (a.format) {
+        case F::k_8_8_8_8: v.size=DkVtxAttribSize_4x8; break;
+        case F::k_10_11_11: case F::k_11_11_10:
+        case F::k_2_10_10_10: v.size=DkVtxAttribSize_10_10_10_2; break;
+        case F::k_16_16_FLOAT: v.type=DkVtxAttribType_Float; [[fallthrough]];
+        case F::k_16_16: v.size=DkVtxAttribSize_2x16; break;
+        case F::k_16_16_16_16_FLOAT: v.type=DkVtxAttribType_Float; [[fallthrough]];
+        case F::k_16_16_16_16: v.size=DkVtxAttribSize_4x16; break;
+        case F::k_32_FLOAT: v.type=DkVtxAttribType_Float; [[fallthrough]];
+        case F::k_32: v.size=DkVtxAttribSize_1x32; break;
+        case F::k_32_32_FLOAT: v.type=DkVtxAttribType_Float; [[fallthrough]];
+        case F::k_32_32: v.size=DkVtxAttribSize_2x32; break;
+        case F::k_32_32_32_FLOAT: v.type=DkVtxAttribType_Float; v.size=DkVtxAttribSize_3x32; break;
+        case F::k_32_32_32_32_FLOAT: v.type=DkVtxAttribType_Float; [[fallthrough]];
+        case F::k_32_32_32_32: v.size=DkVtxAttribSize_4x32; break;
+        default:return false;
+      }
+    }
+    return true;
+  }
+ public:
+  bool open(dk::Device d,dk::Queue q) {
+    if (cmd) return true;
+    device=d;
+    queue=q;
+    data=dk::MemBlockMaker(d,capacity).create();
+    commands=dk::MemBlockMaker(d,2*1024*1024).create();
+    if (!data || !commands) return false;
+    cmd=dk::CmdBufMaker(d).create();
+    return bool(cmd);
+  }
+  uint32_t batches() const { return submissions; }
+  bool flush() {
+    if (!draws) return true;
+    cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image);
+    queue.submitCommands(cmd.finishList());
+    queue.waitIdle();
+    ++submissions;
+    draws=used=0;
+    return !queue.isInErrorState();
+  }
+
+  // Capture the scene once before the first ocean patch. The following
+  // patches must never refract water drawn by an earlier patch.
+  bool snapshot(const dk::Image& target,const dk::Image& z,dk::Image& scene,dk::Image& floor) {
+    if (!begin(0)) return false;
+    const DkImageRect rect{0,0,0,screen::width,screen::height,1};
+    cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image);
+    cmd.copyImage(dk::ImageView(target),rect,dk::ImageView(scene),rect);
+    cmd.copyImage(dk::ImageView(z),rect,dk::ImageView(floor),rect);
+    cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image);
+    color=depth=nullptr;
+    ++draws;
+    return true;
+  }
+
+  bool upload(LiveTexture& tex,std::span<const uint32_t> pixels) {
+    using F=screen::Format;
+    const auto& tf=tex.source.descriptor;
+    const unsigned w=tf.size_2d.width+1,h=tf.size_2d.height+1;
+    if (pixels.empty() || pixels.size_bytes()>capacity || !begin(align(pixels.size_bytes()))) return false;
+    const unsigned imageBytes=pixels.size_bytes();
+    DkImageFormat format=DkImageFormat_RGBA8_Unorm;
+    unsigned expected=w*h*4;
+    const bool cube=tf.dimension==screen::xe::DataDimension::kCube;
+    if (cube) {
+      if (tf.format!=F::k_16_16_16_16_FLOAT || w!=128 || h!=128) return false;
+      format=DkImageFormat_RGBA16_Float;
+      expected=w*h*8*6;
+    } else if (tf.format==F::k_DXT1 || tf.format==F::k_DXT2_3 || tf.format==F::k_DXT4_5) {
+      format=tf.format==F::k_DXT1 ? DkImageFormat_RGBA_BC1 :
+             tf.format==F::k_DXT2_3 ? DkImageFormat_RGBA_BC2 : DkImageFormat_RGBA_BC3;
+      expected=((w+3)/4)*((h+3)/4)*(tf.format==F::k_DXT1 ? 8 : 16);
+    }
+    if (expected!=imageBytes || tex.storage) return false;
+    dk::ImageLayout layout;
+    dk::ImageLayoutMaker(device).setType(cube ? DkImageType_Cubemap : DkImageType_2D)
+        .setDimensions(w,h).setFormat(format).initialize(layout);
+    const auto size=(layout.getSize()+DK_MEMBLOCK_ALIGNMENT-1)&~(DK_MEMBLOCK_ALIGNMENT-1);
+    tex.storage=dk::MemBlockMaker(device,size).setFlags(DkMemBlockFlags_Image|DkMemBlockFlags_GpuCached).create();
+    if (!tex.storage) return false;
+    dk::Image image;
+    image.initialize(layout,tex.storage,0);
+    const auto payload=put(pixels.data(),imageBytes);
+    cmd.copyBufferToImage({payload.addr,0,0},dk::ImageView(image),{0,0,0,w,h,cube ? 6u : 1u});
+    cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image);
+    dk::ImageView view(image);
+    if (!cube && format!=DkImageFormat_RGBA8_Unorm && (tf.swizzle>>9)==5)
+      view.setSwizzle(DkImageSwizzle_Red,DkImageSwizzle_Green,DkImageSwizzle_Blue,DkImageSwizzle_One);
+    tex.descriptor.initialize(view);
+    color=depth=nullptr;
+    tex.lastBatch=submissions;
+    ++draws;
+    return true;
+  }
+
+  bool submit(const IndexedUpload& src,const DrawSurface& dst,LiveTexture* tex,
+              const world::Declaration* decl,TranslatedDraw::Clear clear,
+              const dk::ImageDescriptor* second=nullptr,
+              std::span<const dk::ImageDescriptor* const> coast={}) {
+    if (!coast.empty() && (!second || (coast.size()!=3 && coast.size()!=4))) return false;
+    if (!src.fetch || src.vertices.empty() || src.indices.empty() ||
+        src.vertices.size()>2*1024*1024 || src.indices.size()>65535 ||
+        !dst.vertex.shader.isValid() || !dst.pixel.shader.isValid() ||
+        (!tex && second) || (tex && !tex->storage)) return false;
+    const unsigned vb=src.vertices.size()*4, ib=src.indices.size()*2;
+    if (!begin(align(vb)+align(ib)+4096+768+(decl ? 0 : 4096))) return false;
+    const auto imageSet=data.getGpuAddr(),samplerSet=imageSet+samplerOffset;
+    if (tex) {
+      const auto& tf=tex->source.descriptor;
+      dk::SamplerDescriptor sampler{};
+      const auto wrapX=decl && tf.clamp_x==screen::xe::ClampMode::kRepeat ? DkWrapMode_Repeat : DkWrapMode_ClampToEdge;
+      const auto wrapY=decl && tf.clamp_y==screen::xe::ClampMode::kRepeat ? DkWrapMode_Repeat : DkWrapMode_ClampToEdge;
+      sampler.initialize(dk::Sampler{}.setFilter(DkFilter_Linear,DkFilter_Linear).setWrapMode(wrapX,wrapY));
+      auto* base=static_cast<uint8_t*>(data.getCpuAddr());
+      auto* images=base+draws*Table::images*sizeof(dk::ImageDescriptor);
+      auto store=[&](size_t n,const dk::ImageDescriptor& view) {
+        std::memcpy(images+n*sizeof(view),&view,sizeof(view));
+      };
+      store(0,tex->descriptor);
+      if (second) store(1,*second);
+      for (size_t i=0;i<coast.size();++i) store(2+i,*coast[i]);
+      std::memcpy(base+samplerOffset+draws*sizeof(sampler),&sampler,sizeof(sampler));
+      tex->lastBatch=submissions;
+    }
+    const auto vertexBank=put(src.vertexConstants.data(),4096);
+    TranslatedDraw draw{
+      put(src.vertices.data(),vb),put(src.indices.data(),ib),
+      {decl ? vertexBank : put(src.pixelConstants.data(),4096),put(dst.system.data(),256)},
+      imageSet,samplerSet,
+      dst.width,dst.height,vertexBank,put(src.fetch->data(),512),dst.raster,second!=nullptr,
+      coast.empty() ? 0u : unsigned(2+coast.size())};
+    NativeVertices native{};
+    const bool packed=decl && !decl->tileGrid;
+    if (packed && !vertexLayout(*decl,draw.vertices.addr,native)) return false;
+    const Table table{draws,color==&dst.target && depth==dst.depth,tex!=nullptr,clear};
+    if (!draw.submit(cmd,dst.vertex,dst.pixel,dst.target,dst.depth,packed ? &native : nullptr,&table)) return false;
+    color=&dst.target;
+    depth=dst.depth;
+    ++draws;
+    return true;
+  }
+};
+}  // namespace ra3::gpu

@@ -9,17 +9,23 @@ add_compile_options(-mearly-ra=none)
 add_link_options(-mearly-ra=none)
 # Die deko3D-Ausgabe (src/gpu, nach dem LEGO-Batman-Port und cvhd-recomp) wird Teil des GPU-Plugins.
 set(REXGPU_XENOS_EXTRA_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/trace_backend.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/xenos_processor.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/deko_graphics.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/deko3d_backend.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/cvhd_host_stubs.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/gpu/deko_output.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/switch/host/ra3_menue.cpp")
 include(generated/rexglue.cmake)
-add_executable(ra3 src/main.cpp src/speicherpruefung.c src/ra3_aufloesung.cpp src/ra3_spielstand.cpp)
+add_executable(ra3 src/main.cpp src/ra3_app.cpp src/speicherpruefung.c src/ra3_aufloesung.cpp src/ra3_spielstand.cpp
+    src/ra3_overlay_sdk.cpp)
 rexglue_setup_target(ra3 GPU_PLUGINS xenos)
-target_link_libraries(rexgpu-xenos PRIVATE deko3d)
+find_package(Freetype REQUIRED)
+target_link_libraries(rexgpu-xenos PRIVATE deko3d Freetype::Freetype harfbuzz Freetype::Freetype png bz2 z)
 target_compile_definitions(rexgpu-xenos PRIVATE LEGOBATMAN_RELEASE=1)
-rexglue_switch_add_nro(ra3 NAME "Red Alert 3" AUTHOR "Testlauf" VERSION "0.22.0"
-    ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/icon.jpg")
+set(RA3_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/icon.jpg")
+if(NOT EXISTS "${RA3_ICON}")
+    set(RA3_ICON "${DEVKITPRO}/libnx/default_icon.jpg")
+endif()
+rexglue_switch_add_nro(ra3 NAME "Red Alert 3" AUTHOR "Testlauf" VERSION "0.22.0" ICON "${RA3_ICON}")
 set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/generated/default/ra3_register.cpp
     APPEND PROPERTY COMPILE_OPTIONS "-O0")
 
@@ -39,7 +45,7 @@ if(RA3_ROMFS)
     find_program(RA3_ELF2NRO elf2nro HINTS "${DEVKITPRO}/tools/bin" NO_DEFAULT_PATH REQUIRED)
     add_custom_command(TARGET ra3 POST_BUILD
         COMMAND "${RA3_ELF2NRO}" "$<TARGET_FILE_DIR:ra3>/ra3.stripped.elf" "$<TARGET_FILE_DIR:ra3>/ra3.nro"
-            "--nacp=$<TARGET_FILE_DIR:ra3>/ra3.nacp" "--icon=${CMAKE_CURRENT_SOURCE_DIR}/assets/icon.jpg"
+            "--nacp=$<TARGET_FILE_DIR:ra3>/ra3.nacp" "--icon=${RA3_ICON}"
             "--romfsdir=${RA3_ROMFS}"
         VERBATIM)
 endif()

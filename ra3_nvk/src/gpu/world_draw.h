@@ -1,0 +1,334 @@
+#pragma once
+#include "ui_draw.h"
+#include "terrain_mesh.h"
+
+// The light camera has a private target. Keep its draws out of the scene color buffer.
+namespace ra3::gpu::world {
+namespace xe=rex::graphics::xenos;
+namespace reg=rex::graphics::reg;
+using screen::Registers;
+constexpr unsigned shadowSize=1024;
+enum class Pass { Surface, Ground, Detail, Shadow, Infantry, Team, Water, Tracks, Sprite, Trail, Flash, Particle, Distort, Count };
+constexpr uint64_t tracksVertex=0x8B85C82194E92CDFull;
+constexpr uint64_t spritePixel=0x1E377F6A4E930920ull;
+constexpr uint64_t oceanPixel=0x2A319919875061EDull;
+constexpr uint64_t oceanVertex=0x949B771EE8BB41AFull;
+constexpr uint64_t oceanNoFetch=0xCE973FA0556DCC08ull;
+struct Material {
+  uint8_t texture;
+  Pass pass;
+  bool cutout=false;
+  bool terrain() const { return pass==Pass::Ground || pass==Pass::Detail; }
+  bool overlay() const { return pass==Pass::Detail; }
+  bool shadow() const { return pass==Pass::Shadow; }
+  bool solidShadow() const { return shadow() && !cutout; }
+  bool effect() const { return pass>=Pass::Tracks; }
+  bool water() const { return pass==Pass::Water; }
+  bool strips() const { return water() || pass==Pass::Tracks; }
+};
+inline std::optional<Material> material(uint64_t ps,uint64_t vs=0) {
+  // Both track pixels are shared: one with particles, one with boot images.
+  if (vs==tracksVertex && (ps==spritePixel || ps==screen::bootPixel))
+    return Material{0,Pass::Tracks};
+  switch (ps) {
+    case oceanPixel: return Material{1,Pass::Water};
+    case 0x610D2213ECA43CC1ull: return Material{1,Pass::Ground};
+    case 0xB05A92D369E8BE80ull: return Material{1,Pass::Detail};
+    case 0x2C3E3B600FB91512ull:
+    case 0xFEBF3A9B4291D94Full:
+    case 0xC84EE9B5651ED8C3ull: return Material{3,Pass::Surface};
+    case 0xCE8C47BAA254DAA1ull:
+    case 0x82E78FD6D37E0C68ull: return Material{3,Pass::Team};
+    case 0x64AEFABEAAF90BFAull: return Material{1,Pass::Infantry};
+    case 0xF4CDD1BFDF1562D9ull:
+    case 0x29669192E5A0D8EFull: return Material{1,Pass::Surface};
+    case 0x2B89EC2F5584DDA0ull: return Material{1,Pass::Surface,true};
+    // The light pass emits Z/W in interpolator 1. Foliage needs an alpha mask.
+    case 0x6FBC5E77FC385756ull: return Material{0,Pass::Shadow,true};
+    case 0xD38A4D72B8D19AEBull:
+    case 0xEBEAFBBD97E2FBA3ull:
+    case 0x93CAF38DCDCB737Aull:
+    case 0x2EAC0212A52FBF1Aull:
+    case 0x098930D4ADB214E2ull:
+    case 0xF0726921B600A976ull: return Material{0,Pass::Shadow};
+    // Each effect family exports its tint at a different interpolator.
+    case spritePixel: return Material{0,Pass::Sprite};
+    case 0xD414A046258A1347ull:
+    case 0xD452CCD1D2A91999ull:
+    case 0x7D73F19D30D3AADDull: return Material{0,Pass::Trail};
+    case 0x9FDF1AE15A14EDA0ull: return Material{0,Pass::Flash};
+    case 0x43EF70E8FE9BD60Aull:
+    case 0x91CCCE29DE8C7086ull: return Material{0,Pass::Particle};
+    case 0x8E772F7FC93B15B6ull: return Material{0,Pass::Distort};
+    default: return {};
+  }
+}
+
+// Pixel boolean b128 selects the game's RecolorColor constant (pixel c0).
+// Infantry keeps the mask in diffuse alpha. Vehicles and buildings use t5.b.
+inline bool recolor(const frame::State& state) {
+  return (std::bit_cast<uint32_t>(state.system[16])&1u)!=0;
+}
+
+// Measure the gap between consecutive game presentations. Never bridge a
+// menu, movie, failed swap or scene-mode change. Keep the prior timestamp
+// across report boundaries so a long frame at a boundary is still counted.
+struct Pacing {
+  uint64_t last=0;
+  struct Window {
+    uint64_t longest=0,lightUs=0,otherUs=0;
+    unsigned lights=0,others=0,over50=0,over100=0;
+  } window;
+  void presented(uint64_t now,bool refreshed) {
+    if (last && now>last) {
+      const auto gap=now-last;
+      auto& w=window;
+      w.longest=std::max(w.longest,gap);
+      w.over50+=gap>=50000;
+      w.over100+=gap>=100000;
+      if (refreshed) { ++w.lights; w.lightUs+=gap; }
+      else { ++w.others; w.otherUs+=gap; }
+    }
+    last=now;
+  }
+};
+
+// Keep the light map and its receiver matrix together. Reusing the image with
+// a new camera's transform would make the shadows slide while panning.
+struct LightHistory {
+  unsigned remaining=0;
+  bool rendered=false,valid=false,ground=false;
+  std::array<uint32_t,16> matrix{};
+  bool reuse() const { return remaining!=0; }
+  void terrain(std::array<uint32_t,1024>& bank) {
+    auto* projection=bank.data()+113*4;
+    if (reuse()) std::copy(matrix.begin(),matrix.end(),projection);
+    else if (rendered && !valid) {
+      std::copy_n(projection,16,matrix.begin());
+      valid=true;
+    }
+  }
+  bool advance(bool allow) {
+    // Consume the successful base draw here, before resetting frame state.
+    if (!allow || !ground || !valid) remaining=0;
+    else if (reuse()) --remaining;
+    else remaining=2;
+    ground=rendered=false;
+    valid=reuse();
+    return valid;
+  }
+};
+
+inline std::optional<frame::State> camera(const Registers& regs,Pass pass=Pass::Surface) {
+  using namespace rex::graphics;
+  const auto limit=regs.Get<reg::PA_SC_WINDOW_SCISSOR_BR>();
+  const unsigned width=pass==Pass::Shadow ? shadowSize : screen::width;
+  const unsigned height=pass==Pass::Shadow ? shadowSize : screen::height;
+  if (limit.br_x!=width || limit.br_y!=height) return {};
+  auto state=ui::state(regs,width,height);
+  if (!state) return {};
+  const auto mode=regs.Get<reg::PA_SU_SC_MODE_CNTL>();
+  if (mode.cull_front && mode.cull_back) return {};
+  state->raster.clockwise=mode.face;
+  if (mode.cull_front) state->raster.cull=RasterOptions::Cull::Front;
+  if (mode.cull_back) state->raster.cull=RasterOptions::Cull::Back;
+  auto& sys=state->system;
+  sys[2]=regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZSCALE);
+  sys[6]=regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_ZOFFSET);
+  if (!std::isfinite(sys[2]) || !std::isfinite(sys[6])) return {};
+  std::memcpy(sys.data()+12,&regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031],8*sizeof(uint32_t));
+  std::memcpy(sys.data()+20,&regs[XE_GPU_REG_SHADER_CONSTANT_LOOP_00],32*sizeof(uint32_t));
+  // Native world fragments only read pixel c0. Append it to the existing
+  // system block instead of staging a second 4 KiB bank for every mesh.
+  if (pass==Pass::Infantry || pass==Pass::Team) {
+    const unsigned ps=regs.Get<reg::SQ_PS_CONST>().base;
+    if (ps>256) return {};
+    std::memcpy(sys.data()+52,&regs[XE_GPU_REG_SHADER_CONSTANT_000_X+4*ps],16);
+  }
+  // The depth prepass isn't replayed. Rebuild it from the base colour draws,
+  // including draws that normally compare equal with a prior prepass.
+  const auto depth=regs.Get<reg::RB_DEPTHCONTROL>();
+  const unsigned compare=unsigned(depth.zfunc);
+  state->raster.depthFunc=(compare==4 || compare==6) ? 6 :
+                          (compare==1 || compare==3) ? 3 : sys[2]<0.f ? 6 : 3;
+  // Preserve the actual blend factors even for W3D effects sharing a model
+  // shader. Additive and alpha-blended billboards only read the scene depth.
+  const bool effect=pass>=Pass::Tracks;
+  if (pass==Pass::Shadow || pass==Pass::Ground) state->raster.blend=RasterOptions::Blend::Replace;
+  state->raster.depthWrite=!effect && (depth.z_write_enable ||
+      (!depth.z_enable && pass!=Pass::Detail && state->raster.blend==RasterOptions::Blend::Replace));
+  if (effect && !depth.z_enable) state->raster.depthFunc=7;
+  if (pass==Pass::Water || pass==Pass::Tracks) {
+    const auto draw=regs.Get<reg::VGT_DRAW_INITIATOR>();
+    auto& raster=state->raster;
+    raster.strip=draw.prim_type==xe::PrimitiveType::kTriangleStrip;
+    raster.restart=raster.strip && mode.multi_prim_ib_ena && draw.source_select==xe::SourceSelect::kDMA;
+    raster.cull=RasterOptions::Cull::None;
+    // Test against the reconstructed scene depth, including for the game's
+    // equal-only passes. Keep marks on the sand and behind other geometry.
+    if (raster.depthFunc==7) raster.depthFunc=sys[2]<0.f ? 6 : 3;
+    using Blend=RasterOptions::Blend;
+    if (pass==Pass::Water) {
+      raster.blend=Blend::Straight;
+      raster.depthWrite=true;
+    } else {
+      sys[6]+=(raster.depthFunc==6 ? 1.f : -1.f)*0.000004f;
+      const auto factors=regs.Get<reg::RB_BLENDCONTROL>().value&0x1fffu;
+      if (factors==0x400 || factors==8) raster.blend=Blend::Multiply;
+      else if (raster.blend==Blend::Replace) raster.blend=Blend::Straight;
+    }
+  }
+  return state;
+}
+
+constexpr unsigned maxAttributes=16;
+using Format=xe::VertexFormat;
+constexpr uint64_t tileShader=0xEC5C33A4EFA29CA8ull;
+constexpr unsigned cellWords=terrain::cellWords,cornerWords=terrain::cornerWords;
+constexpr unsigned tileWords=terrain::tableWords;
+
+// Xenos packs signed vectors in a single word, X in the low bits. Retain
+// sign and the ten high bits per component for Maxwell's normalized format.
+inline uint32_t normal10(uint32_t v, Format format) {
+  if (format==Format::k_10_11_11)
+    return ((v>>1)&1023u)|((v>>2)&0x3ffffc00u);
+  return (v&1023u)|((v>>1)&0xffc00u)|((v>>2)&0x3ff00000u);
+}
+
+inline void copyWords(uint32_t* dst,const std::byte* src,unsigned words,xe::Endian endian) {
+  if (endian==xe::Endian::kNone) {
+    std::memcpy(dst,src,4*words);
+    return;
+  }
+  unsigned i=0;
+  if (endian==xe::Endian::k8in32) {
+    for (;i+4<=words;i+=4) {
+      std::array<uint32_t,4> block;
+      std::memcpy(block.data(),src+4*i,16);
+      for (auto& word:block) word=std::byteswap(word);
+      std::memcpy(dst+i,block.data(),16);
+    }
+  }
+  for (;i<words;++i) {
+    uint32_t v;
+    std::memcpy(&v,src+4*i,4);
+    dst[i]=xe::GpuSwap(v,endian);
+  }
+}
+
+struct Declaration {
+  struct Input {
+    unsigned stream,offset;
+    Format format;
+    bool sign,normalized;
+    std::array<int32_t,4> swizzle;
+  };
+  struct Stream { unsigned slot,stride,extent,start,words; };
+  std::array<Input,maxAttributes> attr{};
+  mutable std::array<Stream,maxAttributes> streams{};
+  unsigned count=0,buffers=0;
+  bool tileGrid=false;
+  uint64_t vertexProgram=0;
+
+  static unsigned width(Format format) {
+    switch (format) {
+      case Format::k_10_11_11: case Format::k_11_11_10:
+      case Format::k_8_8_8_8: case Format::k_2_10_10_10: case Format::k_16_16:
+      case Format::k_16_16_FLOAT: case Format::k_32_FLOAT: case Format::k_32: return 1;
+      case Format::k_16_16_16_16: case Format::k_16_16_16_16_FLOAT:
+      case Format::k_32_32_FLOAT: case Format::k_32_32: return 2;
+      case Format::k_32_32_32_FLOAT: return 3;
+      case Format::k_32_32_32_32_FLOAT: case Format::k_32_32_32_32: return 4;
+      default: return 0;
+    }
+  }
+  bool bind(std::span<const uint32_t> words,const GenericVertex& vs,std::span<const uint8_t> map) {
+    std::array<GenericVertex::Fetch,maxAttributes> order{};
+    if (!vs.count || vs.count>maxAttributes || !vs.match(map,std::span(order).first(vs.count))) return false;
+    count=vs.count;
+    buffers=0;
+    // Walk instructions before remapping to the translated shader's inputs.
+    // Mini fetches inherit the last full fetch, even across intervening ALU.
+    unsigned stream=maxAttributes;
+    for (unsigned at=0;at+2<words.size();at+=3) {
+      unsigned i=0;
+      while (i<count && order[i].instruction!=at/3) ++i;
+      if (i==count) continue;
+      const auto f=std::bit_cast<rex::graphics::ucode::VertexFetchInstruction>(
+          std::array<uint32_t,3>{words[at],words[at+1],words[at+2]});
+      if (f.offset()<0 || f.exp_adjust() || f.is_dest_relative()) return false;
+      if (!f.is_mini_fetch()) {
+        const unsigned slot=f.fetch_constant_index();
+        if (!f.stride() || slot>=xe::kVertexFetchConstantCount || f.is_src_relative()) return false;
+        stream=0;
+        while (stream<buffers && (streams[stream].slot!=slot || streams[stream].stride!=f.stride())) ++stream;
+        if (stream==buffers) streams[buffers++]={slot,f.stride(),0,0,0};
+      }
+      if (stream>=buffers) return false;
+      const auto size=width(f.data_format());
+      const auto end=unsigned(f.offset())+size;
+      if (!size || end>streams[stream].stride) return false;
+      if ((f.data_format()==Format::k_10_11_11 || f.data_format()==Format::k_11_11_10)
+          && !f.is_normalized()) return false;
+      streams[stream].extent=std::max(streams[stream].extent,end);
+      attr[i]={stream,unsigned(f.offset()),f.data_format(),f.is_signed(),f.is_normalized(),order[i].swizzle};
+    }
+    return buffers>0;
+  }
+
+  // The terrain shader computes its own fetch indices. A 16x16 patch has
+  // 256 material records but 289 shared corners and up to 1024 vertex IDs.
+  // Preserve both tables and the unrebased first ID for terrain::expand.
+  template<class Read>
+  bool grid(const Registers& regs,Read&& read,std::vector<uint32_t>& out,unsigned first) const {
+    if (buffers!=2 || count!=7) return false;
+    out.assign(tileWords,0);
+    for (unsigned i=0;i<2;++i) {
+      const unsigned words=i ? cornerWords : cellWords;
+      const auto vf=regs.GetVertexFetch(94+i);
+      if (vf.type!=xe::FetchConstantType::kVertex || vf.size<words) return false;
+      const auto data=read(uint32_t(vf.address)<<2,words*4);
+      if (data.size()!=words*4) return false;
+      auto* dst=out.data()+(i ? cellWords : 0);
+      copyWords(dst,data.data(),words,vf.endian);
+    }
+    out.back()=first;
+    return true;
+  }
+
+  // Keep the original packed values. Maxwell can convert bytes, half floats
+  // and normalized integers directly when fetching vertices.
+  template<class Read>
+  bool unpackRange(const Registers& regs,unsigned first,unsigned last,Read&& read,
+                   std::vector<uint32_t>& vertices,GenericVertex::Swizzles& swizzles) const {
+    if (last>65535 || !count || !buffers) return false;
+    for (unsigned i=0;i<count;++i) swizzles[i]=attr[i].swizzle;
+    if (tileGrid) return grid(regs,read,vertices,first);
+    vertices.clear();
+    for (unsigned i=0;i<buffers;++i) {
+      auto& b=streams[i];
+      const auto vf=regs.GetVertexFetch(b.slot);
+      const uint64_t skip=uint64_t(first)*b.stride;
+      const uint64_t addr=(uint64_t(vf.address)+skip)*4;
+      b.start=unsigned(vertices.size());
+      b.words=last*b.stride+b.extent;
+      if (vf.type!=xe::FetchConstantType::kVertex || skip+b.words>vf.size ||
+          addr+b.words*4>0x100000000ull || b.start+b.words>2*1024*1024) return false;
+      const auto data=read(uint32_t(addr),b.words*4);
+      if (data.size()!=b.words*4) return false;
+      vertices.resize(b.start+b.words);
+      auto* dest=vertices.data()+b.start;
+      copyWords(dest,data.data(),b.words,vf.endian);
+      for (unsigned n=0;n<count;++n) {
+        const auto& a=attr[n];
+        if (a.stream!=i || (a.format!=Format::k_10_11_11 && a.format!=Format::k_11_11_10)) continue;
+        bool done=false;
+        for (unsigned k=0;k<n;++k)
+          if (attr[k].stream==i && attr[k].offset==a.offset && attr[k].format==a.format) done=true;
+        if (!done) for (unsigned j=a.offset;j<b.words;j+=b.stride) dest[j]=normal10(dest[j],a.format);
+      }
+    }
+    return true;
+  }
+};
+}  // namespace ra3::gpu::world

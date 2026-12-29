@@ -1,0 +1,453 @@
+#include "indexed_output.h"
+#include "presentation.h"
+#include <switch.h>
+#include <map>
+#include <cstdio>
+
+extern "C" const char* RexSwitchLogDir(void);
+
+namespace ra3::gpu {
+namespace {
+constexpr uint32_t width=1280,height=720;
+constexpr auto directory="romfs:/shaders/";
+constexpr auto imageFlags=DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+
+struct Programs {
+  Program vertex,pixel,fast;
+  bool hasFast=false;
+  bool generic=false;
+};
+}  // namespace
+
+struct IndexedOutput::Context {
+  dk::UniqueDevice device;
+  Presentation presentation;
+  std::unique_ptr<Programs[]> programs;
+  size_t count=0;
+  dk::UniqueMemBlock commands,displays,render,depthStorage,readback,upload;
+  dk::UniqueCmdBuf cmd;
+  dk::Image buffers[2],target,depth;
+  dk::UniqueSwapchain chain;
+  dk::UniqueQueue queue;
+  LiveBatch batch;
+  std::map<uint64_t,WorldProgram> worldShaders;
+  std::array<Program,size_t(world::Pass::Count)> worldPixels;
+  Program solidShadow,waterDetail,waterCoast,waterSky;
+  dk::UniqueMemBlock sceneStorage,floorStorage;
+  dk::Image scene,floor;
+  dk::ImageDescriptor sceneView{},floorView{};
+  bool snapshotReady=false,reportedOcean=false;
+  dk::UniqueMemBlock lightStorage,lightDepthStorage;
+  dk::Image light,lightDepth;
+  dk::ImageDescriptor lightView{};
+  bool lightReady=false;
+  bool worldReady=false;
+  std::optional<frame::Target> current,depthKey;
+
+  ~Context() {
+    if (healthy()) queue.waitIdle();
+  }
+  bool healthy() { return queue && !queue.isInErrorState(); }
+  void begin() {
+    cmd.clear();
+    cmd.addMemory(commands,0,commands.getSize());
+  }
+  bool finish() {
+    queue.submitCommands(cmd.finishList());
+    queue.waitIdle();
+    return healthy();
+  }
+  bool reserve(dk::UniqueMemBlock& block,uint32_t bytes) {
+    if (!block || block.getSize()<bytes)
+      block=dk::MemBlockMaker(device,Presentation::aligned(bytes)).create();
+    return bool(block);
+  }
+  bool init(const std::vector<ProgramPair>& names) {
+    device=dk::DeviceMaker{}.create();
+    if (!device || names.empty() || !presentation.init(device,width,height,directory)) return false;
+    presentation.loadMovie(device,directory);
+    if (!solidShadow.load(device,std::string(directory)+"shadow_solid.frag.dksh",1)) return false;
+    if (!waterDetail.load(device,std::string(directory)+"water_detail.frag.dksh",1)) return false;
+    if (!waterCoast.load(device,std::string(directory)+"water_coast.frag.dksh",1) ||
+        !waterSky.load(device,std::string(directory)+"water_sky.frag.dksh",1)) return false;
+    constexpr const char* passes[]={"surface","terrain","terrain_overlay","shadow","infantry","team","water","tracks","sprite",
+                                    "trail","flash","particle","distort"};
+    static_assert(std::size(passes)==size_t(world::Pass::Count));
+    for (size_t i=0;i<std::size(passes);++i)
+      if (!worldPixels[i].load(device,std::string(directory)+passes[i]+".frag.dksh",1)) return false;
+    worldReady=true;
+    count=names.size();
+    programs=std::make_unique<Programs[]>(count);
+    for (size_t i=0;i<count;++i) {
+      auto& item=programs[i];
+      const auto& pair=names[i];
+      item.generic=pair.generic;
+      if (!item.vertex.load(device,directory+pair.vertexFile(),0) ||
+          !item.pixel.load(device,directory+ProgramPair::file(pair.pixel,".frag"),1)) return false;
+      item.hasFast=item.fast.load(device,directory+ProgramPair::file(pair.pixel,".fast.frag"),1);
+    }
+    dk::ImageLayout layout;
+    dk::ImageLayoutMaker(device).setDimensions(width,height).setFormat(DkImageFormat_RGBA8_Unorm)
+        .setFlags(DkImageFlags_UsageRender|DkImageFlags_UsagePresent|DkImageFlags_Usage2DEngine).initialize(layout);
+    const uint32_t stride=(layout.getSize()+layout.getAlignment()-1)&~(layout.getAlignment()-1);
+    displays=dk::MemBlockMaker(device,Presentation::aligned(2*stride)).setFlags(imageFlags).create();
+    if (!displays) return false;
+    for (unsigned i=0;i<2;++i) buffers[i].initialize(layout,displays,i*stride);
+    const DkImage* ptrs[]={&buffers[0],&buffers[1]};
+    chain=dk::SwapchainMaker(device,nwindowGetDefault(),ptrs,2).create();
+    if (!chain || !reserve(commands,65536)) return false;
+    cmd=dk::CmdBufMaker(device).create();
+    queue=dk::QueueMaker(device).create();
+    return cmd && healthy();
+  }
+  // The light map remains valid until the processor retires its matching matrix.
+  bool captureOcean() {
+    if (snapshotReady) return true;
+    auto allocate=[&](dk::UniqueMemBlock& storage,dk::Image& image,dk::ImageDescriptor& descriptor,DkImageFormat format) {
+      if (storage) return true;
+      dk::ImageLayout layout;
+      dk::ImageLayoutMaker(device).setDimensions(width,height).setFormat(format)
+          .setFlags(DkImageFlags_UsageRender).initialize(layout);
+      storage=dk::MemBlockMaker(device,Presentation::aligned(layout.getSize())).setFlags(imageFlags).create();
+      if (!storage) return false;
+      image.initialize(layout,storage,0);
+      descriptor.initialize(dk::ImageView(image));
+      return true;
+    };
+    if (!allocate(sceneStorage,scene,sceneView,DkImageFormat_RGBA8_Unorm) ||
+        !allocate(floorStorage,floor,floorView,DkImageFormat_Z24S8)) return false;
+    snapshotReady=batch.snapshot(target,depth,scene,floor);
+    return snapshotReady;
+  }
+  bool prepareLight() {
+    constexpr unsigned size=world::shadowSize;
+    auto allocate=[&](dk::UniqueMemBlock& storage,dk::Image& image,DkImageFormat format) {
+      if (storage) return true;
+      dk::ImageLayout layout;
+      dk::ImageLayoutMaker(device).setDimensions(size,size).setFormat(format)
+          .setFlags(DkImageFlags_UsageRender).initialize(layout);
+      storage=dk::MemBlockMaker(device,Presentation::aligned(layout.getSize())).setFlags(imageFlags).create();
+      if (!storage) return false;
+      image.initialize(layout,storage,0);
+      return true;
+    };
+    if (!allocate(lightStorage,light,DkImageFormat_R32_Float) ||
+        !allocate(lightDepthStorage,lightDepth,DkImageFormat_Z24S8)) return false;
+    lightView.initialize(dk::ImageView(light));
+    return true;
+  }
+  bool clearDepth(float value) {
+    if (!current || !depthStorage) return false;
+    begin();
+    dk::ImageView color(target),z(depth);
+    cmd.bindRenderTargets({&color},&z);
+    cmd.setViewports(0,{DkViewport{0,0,float(current->width),float(current->height),0,1}});
+    cmd.setScissors(0,{DkScissor{0,0,current->width,current->height}});
+    cmd.bindDepthStencilState(dk::DepthStencilState{}.setDepthWriteEnable(true));
+    cmd.clearDepthStencil(true,value,0,0);
+    return finish();
+  }
+  bool selectDepth(frame::Target key,bool inBatch=false) {
+    if (depthKey==key) return true;
+    depthKey.reset();
+    dk::ImageLayout layout;
+    dk::ImageLayoutMaker(device).setDimensions(key.width,key.height).setFormat(DkImageFormat_Z24S8)
+        .setFlags(DkImageFlags_UsageRender).initialize(layout);
+    const uint32_t bytes=Presentation::aligned(layout.getSize());
+    if (!depthStorage || depthStorage.getSize()<bytes)
+      depthStorage=dk::MemBlockMaker(device,bytes).setFlags(imageFlags).create();
+    if (!depthStorage) return false;
+    depth.initialize(layout,depthStorage,0);
+    if (!inBatch && !clearDepth(1.f)) return false;
+    depthKey=key;
+    return true;
+  }
+  bool select(frame::Target key,bool inBatch=false) {
+    if (current==key) {
+      if (inBatch) depthKey.reset();
+      return true;
+    }
+    // Until EDRAM aliasing is implemented, start each new target at transparent
+    // black. A different tile base must never inherit the last image's pixels.
+    current.reset();
+    depthKey.reset();
+    dk::ImageLayout layout;
+    dk::ImageLayoutMaker(device).setDimensions(key.width,key.height).setFormat(DkImageFormat_RGBA8_Unorm)
+        .setFlags(DkImageFlags_UsageRender|DkImageFlags_Usage2DEngine).initialize(layout);
+    if (!render || render.getSize()<layout.getSize())
+      render=dk::MemBlockMaker(device,Presentation::aligned(layout.getSize())).setFlags(imageFlags).create();
+    if (!render) return false;
+    target.initialize(layout,render,0);
+    if (inBatch) {
+      current=key;
+      return true;
+    }
+    begin();
+    dk::ImageView view(target);
+    cmd.bindRenderTargets({&view});
+    cmd.setViewports(0,{DkViewport{0,0,float(key.width),float(key.height),0,1}});
+    cmd.setScissors(0,{DkScissor{0,0,key.width,key.height}});
+    cmd.bindColorWriteState(dk::ColorWriteState{});
+    cmd.clearColor(0,DkColorMask_RGBA,0.f,0.f,0.f,0.f);
+    if (!finish()) return false;
+    current=key;
+    return true;
+  }
+};
+
+IndexedOutput::IndexedOutput()=default;
+IndexedOutput::~IndexedOutput()=default;
+
+bool IndexedOutput::Open(const std::vector<ProgramPair>& programs,IndexedStream& stream) {
+  if (ctx) return false;
+  ctx=std::make_unique<Context>();
+  return ctx->init(programs) && stream.open(ctx->device,ctx->queue);
+}
+
+void IndexedOutput::Close() { ctx.reset(); }
+bool IndexedOutput::Healthy() const { return ctx && ctx->healthy(); }
+bool IndexedOutput::HasFast(uint32_t id) const {
+  return ctx && ctx->programs && id && id<=ctx->count && ctx->programs[id-1].hasFast;
+}
+std::optional<frame::Target> IndexedOutput::Current() const {
+  return Healthy() ? ctx->current : std::nullopt;
+}
+std::optional<frame::Target> IndexedOutput::CurrentDepth() const {
+  return Healthy() ? ctx->depthKey : std::nullopt;
+}
+bool IndexedOutput::ClearDepth(float value) {
+  return Healthy() && ctx->depthKey && ctx->clearDepth(value);
+}
+
+bool IndexedOutput::Draw(IndexedStream& stream,uint32_t id,const rex::graphics::RegisterFile& regs,
+                         const IndexedUpload& src) {
+  if (!ctx || !ctx->healthy() || !id || id>ctx->count) return false;
+  if (ctx->programs[id-1].generic!=src.fetch.has_value()) return false;
+  auto state=frame::drawState(regs);
+  if (!state || !ctx->select(state->target)) return false;
+  if (state->depth && !ctx->selectDepth(*state->depth)) return false;
+  const auto& shaders=ctx->programs[id-1];
+  const bool fast=shaders.hasFast && ra3_setting_short_shaders() && !state->system[8];
+  if (!stream.submit(src,{shaders.vertex,fast ? shaders.fast : shaders.pixel,ctx->target,
+                          state->target.width,state->target.height,state->system,state->raster,
+                          state->depth ? &ctx->depth : nullptr})) {
+    ctx->current.reset();
+    return false;
+  }
+  return true;
+}
+
+const IndexedOutput::WorldProgram* IndexedOutput::LookupWorld(const GenericVertex& vs) {
+  if (!Healthy() || !ctx->worldReady || !vs.count || vs.count>world::maxAttributes) return nullptr;
+  auto& shaders=ctx->worldShaders;
+  auto found=shaders.find(vs.key);
+  if (found==shaders.end()) {
+    if (shaders.size()>=128) return nullptr;
+    auto& entry=shaders[vs.key];
+    const auto file=directory+ProgramPair::file(vs.key,".gvert");
+    const auto mapping=file.substr(0,file.size()-11)+".gmap";
+    std::unique_ptr<FILE,decltype(&std::fclose)> f(std::fopen(mapping.c_str(),"rb"),&std::fclose);
+    if (!f || std::fread(entry.map.data(),1,vs.count*2,f.get())!=vs.count*2 ||
+        std::fgetc(f.get())!=EOF || !entry.vertex.load(ctx->device,file,0)) return nullptr;
+    entry.count=vs.count;
+    return &entry;
+  }
+  return found->second.count==vs.count ? &found->second : nullptr;
+}
+
+bool IndexedOutput::Flush() { return Healthy() && ctx->batch.flush(); }
+void IndexedOutput::EndShadowFrame() { if (ctx) ctx->lightReady=false; }
+bool IndexedOutput::Upload(LiveTexture& texture,std::span<const uint32_t> data) {
+  return Healthy() && ctx->batch.open(ctx->device,ctx->queue) && ctx->batch.upload(texture,data);
+}
+uint32_t IndexedOutput::Batches() const { return ctx ? ctx->batch.batches() : 0; }
+
+bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const IndexedUpload& src,
+                              LiveTexture* atlas,LiveTexture* mask,bool first,const WorldProgram* program,
+                              const world::Declaration* declaration,const world::Material* material,LiveTexture* sky) {
+  if (!Healthy() || !src.fetch || !ctx->batch.open(ctx->device,ctx->queue)) return false;
+  if (!program && (!id || id>ctx->count || !ctx->programs[id-1].generic)) return false;
+  using Clear=TranslatedDraw::Clear;
+  if (program && material && material->shadow()) {
+    if (!declaration || (!ctx->lightReady && (!Flush() || !ctx->prepareLight()))) return false;
+    const auto& pixel=material->solidShadow() ? ctx->solidShadow : ctx->worldPixels[size_t(material->pass)];
+    if (!ctx->batch.submit(src,{program->vertex,pixel,ctx->light,
+            world::shadowSize,world::shadowSize,state.system,state.raster,&ctx->lightDepth},
+            atlas,declaration,ctx->lightReady ? Clear::None : Clear::Light)) return false;
+    ctx->lightReady=true;
+    return true;
+  }
+  if (!atlas && !(program && material && material->water())) return false;
+  if (first && (!Flush() || !ctx->select(state.target,true))) return false;
+  if (first) ctx->snapshotReady=false;
+  if (!ctx->current) return false;
+  if (program) {
+    const bool startDepth=!ctx->depthKey;
+    if (!material || !declaration || (startDepth &&
+        (!Flush() || !ctx->selectDepth(*ctx->current,true)))) return false;
+    const auto* pixel=&ctx->worldPixels[size_t(material->pass)];
+    auto system=state.system;
+    const dk::ImageDescriptor* second=nullptr;
+    const dk::ImageDescriptor* extras[4]{};
+    unsigned extraCount=0;
+    if (material->terrain()) {
+      system[11]=ctx->lightReady ? 1.f : 0.f;
+      second=ctx->lightReady ? &ctx->lightView : &atlas->descriptor;
+    } else if (material->water() && atlas) {
+      pixel=&ctx->waterDetail;
+      if (!startDepth && ctx->current->width==width && ctx->current->height==height && ctx->captureOcean()) {
+        pixel=sky ? &ctx->waterSky : &ctx->waterCoast;
+        second=mask ? &mask->descriptor : &atlas->descriptor;
+        system[53]=mask ? 1.f : 0.f;
+        system[54]=ctx->lightReady ? 1.f : 0.f;
+        extras[0]=&ctx->sceneView;
+        extras[1]=&ctx->floorView;
+        extras[2]=ctx->lightReady ? &ctx->lightView : &atlas->descriptor;
+        extraCount=3;
+        if (sky) extras[extraCount++]=&sky->descriptor;
+      }
+      if (!ctx->reportedOcean) {
+        std::fprintf(stderr,"[RA3 ocean] scene=%u foam=%u sky=%u shadows=%u\n",
+            unsigned(extraCount!=0),unsigned(mask!=nullptr),unsigned(extraCount==4),unsigned(ctx->lightReady));
+        ctx->reportedOcean=true;
+      }
+    } else if (material->pass==world::Pass::Team) {
+      system[11]=mask ? 1.f : 0.f;
+      second=mask ? &mask->descriptor : &atlas->descriptor;
+    }
+    const auto clear=first ? Clear::ColorDepth : startDepth ? Clear::Depth : Clear::None;
+    const bool ok=ctx->batch.submit(src,{program->vertex,*pixel,ctx->target,
+                              width,height,system,state.raster,&ctx->depth},atlas,declaration,clear,second,
+                              std::span(extras,extraCount));
+    if (!ok && startDepth) ctx->depthKey.reset();
+    return ok;
+  }
+  const auto& p=ctx->programs[id-1];
+  return ctx->batch.submit(src,{p.vertex,p.pixel,ctx->target,width,height,state.system,state.raster},
+                           atlas,nullptr,first ? Clear::Color : Clear::None);
+}
+
+bool IndexedOutput::PresentUi() {
+  if (!Healthy() || !ctx->current || ctx->current->width!=width || ctx->current->height!=height) return false;
+  const int slot=ctx->queue.acquireImage(ctx->chain);
+  if (slot<0 || slot>=2) return false;
+  ctx->begin();
+  ctx->presentation.draw(ctx->cmd,slot,ctx->target,ctx->buffers[slot]);
+  ctx->queue.submitCommands(ctx->cmd.finishList());
+  ctx->queue.presentImage(ctx->chain,slot);
+  ctx->queue.waitIdle();
+  return ctx->healthy();
+}
+
+std::span<const uint32_t> IndexedOutput::Readback() {
+  const auto w=ctx->current->width,h=ctx->current->height;
+  if (!ctx->reserve(ctx->readback,w*h*4)) return {};
+  ctx->begin();
+  ctx->cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image);
+  ctx->cmd.copyImageToBuffer(dk::ImageView(ctx->target),{0,0,0,w,h,1},{ctx->readback.getGpuAddr(),0,0});
+  if (!ctx->finish()) return {};
+  return {static_cast<const uint32_t*>(ctx->readback.getCpuAddr()),w*h};
+}
+
+void IndexedOutput::SampleLayer(const char* layer,uint32_t frame) {
+  if (!Flush() || !ctx->current) return;
+  auto pixels=Readback();
+  if (pixels.empty()) return;
+  unsigned lit=0,opaque=0,green=0,changed=0;
+  for (auto p:pixels) {
+    unsigned r=p&255,g=(p>>8)&255,b=(p>>16)&255;
+    lit+=std::max({r,g,b})>8;
+    opaque+=(p>>24)==255;
+    green+=g>r+60 && g>b+60;
+    changed+=(p&0xffffff)!=(pixels[0]&0xffffff);
+  }
+  std::fprintf(stderr,"[RA3 pixels] %s frame=%u count=%u lit=%u opaque=%u green=%u varied=%u\n",
+               layer,frame,unsigned(pixels.size()),lit,opaque,green,changed);
+  // Only the game's offscreen render target, at fixed frame numbers. Never
+  // read display buffers, movie frames or the system UI. Reuse bounded names.
+  const char* dir=RexSwitchLogDir();
+  if (!dir || !*dir || ctx->current->width!=width || ctx->current->height!=height ||
+      (frame!=320 && frame!=1500 && frame!=300 && frame!=800 && frame!=90 && frame!=450)) return;
+  std::vector<uint8_t> rgb(width/4*height/4*3);
+  size_t at=0;
+  for (unsigned y=2;y<height;y+=4) for (unsigned x=2;x<width;x+=4) {
+    const auto p=pixels[y*width+x];
+    for (unsigned shift:{0u,8u,16u}) rgb[at++]=uint8_t(p>>shift);
+  }
+  const auto path=std::string(dir)+"ra3-layer-"+std::to_string(frame)+"-"+layer+".ppm";
+  if (auto* f=std::fopen(path.c_str(),"wb")) {
+    std::fprintf(f,"P6\n%u %u\n255\n",width/4,height/4);
+    const bool wrote=std::fwrite(rgb.data(),1,rgb.size(),f)==rgb.size();
+    if (std::fclose(f) || !wrote) std::fprintf(stderr,"[RA3 pixels] incomplete layer sample\n");
+  }
+}
+
+bool IndexedOutput::PresentMovie(screen::Frame& frame) {
+  if (!Healthy() || frame.source!=screen::Source::Video || frame.yuv.size()!=width*height*3/2) return false;
+  if (!ctx->presentation.hasMovie()) {
+    frame.convert();
+    return Present(frame.pixels,width,height);
+  }
+  dk::ImageLayout layouts[2];
+  for (unsigned i=0;i<2;++i)
+    dk::ImageLayoutMaker(ctx->device).setDimensions(width>>i,height>>i).setFormat(DkImageFormat_R8_Unorm)
+        .setFlags(DkImageFlags_PitchLinear).setPitchStride(width>>i).initialize(layouts[i]);
+  const auto ySize=Presentation::aligned(layouts[0].getSize()),uvSize=Presentation::aligned(layouts[1].getSize());
+  if (!ctx->reserve(ctx->upload,ySize+2*uvSize)) return false;
+  auto* dst=static_cast<uint8_t*>(ctx->upload.getCpuAddr());
+  constexpr unsigned n=width*height;
+  std::memcpy(dst,frame.yuv.data(),n);
+  std::memcpy(dst+ySize,frame.yuv.data()+n,n/4);
+  std::memcpy(dst+ySize+uvSize,frame.yuv.data()+n+n/4,n/4);
+  dk::Image y;
+  Presentation::Movie planes{};
+  y.initialize(layouts[0],ctx->upload,0);
+  planes.u.initialize(layouts[1],ctx->upload,ySize);
+  planes.v.initialize(layouts[1],ctx->upload,ySize+uvSize);
+  planes.conversion=frame.matrix.normalized();
+  const int slot=ctx->queue.acquireImage(ctx->chain);
+  if (slot<0 || slot>=2) return false;
+  ctx->begin();
+  ctx->presentation.drawPass(ctx->cmd,slot,y,ctx->buffers[slot],width,height,Presentation::Filter::Linear,true,&planes);
+  ctx->queue.submitCommands(ctx->cmd.finishList());
+  ctx->queue.presentImage(ctx->chain,slot);
+  ctx->queue.waitIdle();
+  return ctx->healthy();
+}
+
+bool IndexedOutput::Present(std::span<const uint32_t> pixels,uint32_t w,uint32_t h,
+                            std::span<uint32_t> capture,int* slotOut) {
+  if (!Healthy() || !w || !h || w>1920 || h>1080 || pixels.size()!=w*h) return false;
+  if (!capture.empty() && (capture.size()!=width*height ||
+      !ctx->reserve(ctx->readback,width*height*4))) return false;
+  constexpr uint32_t align=DK_IMAGE_LINEAR_STRIDE_ALIGNMENT;
+  const uint32_t pitch=(w*4+align-1)&~(align-1);
+  dk::ImageLayout layout;
+  dk::ImageLayoutMaker(ctx->device).setDimensions(w,h).setFormat(DkImageFormat_RGBA8_Unorm)
+      .setFlags(DkImageFlags_PitchLinear).setPitchStride(pitch).initialize(layout);
+  if (!ctx->reserve(ctx->upload,layout.getSize())) return false;
+  auto* rows=static_cast<std::byte*>(ctx->upload.getCpuAddr());
+  for (uint32_t y=0;y<h;++y) std::memcpy(rows+y*pitch,pixels.data()+y*w,w*4);
+  dk::Image image;
+  image.initialize(layout,ctx->upload,0);
+  const int slot=ctx->queue.acquireImage(ctx->chain);
+  if (slot<0 || slot>=2) return false;
+  ctx->begin();
+  ctx->presentation.draw(ctx->cmd,slot,image,ctx->buffers[slot]);
+  // Optional diagnostic readback before the window takes ownership. The
+  // normal swap path never requests this extra copy.
+  if (!capture.empty()) {
+    ctx->cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image);
+    ctx->cmd.copyImageToBuffer(dk::ImageView(ctx->buffers[slot]),{0,0,0,width,height,1},
+                               {ctx->readback.getGpuAddr(),0,0});
+  }
+  ctx->queue.submitCommands(ctx->cmd.finishList());
+  ctx->queue.presentImage(ctx->chain,slot);
+  // Serial until the project has per-frame fences for every borrowed upload.
+  ctx->queue.waitIdle();
+  if (!ctx->healthy()) return false;
+  if (slotOut) *slotOut=slot;
+  if (!capture.empty()) std::memcpy(capture.data(),ctx->readback.getCpuAddr(),capture.size_bytes());
+  return true;
+}
+}  // namespace ra3::gpu

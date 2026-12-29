@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -54,50 +55,100 @@ struct LanguageData {
 
 // Der übersetzte Spielcode passt nur zu genau diesem Programm. Die Fassungen unterscheiden sich im Kopf der default.xex
 // (Region, Unterschrift), die Prüfsumme des Programms selbst (image_hash) ist bei passenden gleich.
+inline uint32_t ReadBigEndian(const uint8_t* bytes) {
+  return uint32_t(bytes[0]) << 24 | uint32_t(bytes[1]) << 16 | uint32_t(bytes[2]) << 8 | bytes[3];
+}
+
 inline bool SameProgram(const std::filesystem::path& xex) {
   static constexpr uint8_t kImageHash[20] = {0xb6, 0xe4, 0x5f, 0x16, 0x54, 0x11, 0x7e, 0x43, 0x7c, 0x70,
                                              0x8d, 0x29, 0x81, 0x01, 0xc5, 0xec, 0x2d, 0x01, 0x36, 0x1a};
   std::ifstream file(xex, std::ios::binary);
   uint8_t head[24];
   if (!file.read(reinterpret_cast<char*>(head), sizeof(head)) || std::memcmp(head, "XEX2", 4) != 0) return false;
-  const uint32_t security = uint32_t(head[16]) << 24 | uint32_t(head[17]) << 16 | uint32_t(head[18]) << 8 | head[19];
+  const uint32_t header_size = ReadBigEndian(head + 8), security = ReadBigEndian(head + 16);
+  std::error_code ec;
+  if (std::filesystem::file_size(xex, ec) <= header_size || ec || security < sizeof(head) ||
+      uint64_t(security) + 0x114 + sizeof(kImageHash) > header_size) return false;
   uint8_t hash[sizeof(kImageHash)];
   return file.seekg(std::streamoff(security) + 0x114) && file.read(reinterpret_cast<char*>(hash), sizeof(hash)) &&
          std::memcmp(hash, kImageHash, sizeof(hash)) == 0;
 }
 
-inline LanguageData CheckLanguage(const std::filesystem::path& folder, const Language& language, bool same_program) {
-  LanguageData data{&language, DataState::kReady, folder, {}, nullptr};
+inline std::string LowerName(std::string name) {
+  std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+  return name;
+}
+
+// Only inspect the archive header here. Full byte verification runs on the PC before transfer.
+inline bool ValidBig(const std::filesystem::path& file) {
   std::error_code ec;
+  if (!std::filesystem::is_regular_file(file, ec)) return false;
+  uint8_t header[16];
+  std::ifstream stream(file, std::ios::binary);
+  if (!stream.read(reinterpret_cast<char*>(header), sizeof(header)) || std::memcmp(header, "BIG4", 4)) return false;
+  const uint32_t size = uint32_t(header[4]) | uint32_t(header[5]) << 8 | uint32_t(header[6]) << 16 |
+                        uint32_t(header[7]) << 24;
+  const uint32_t count = ReadBigEndian(header + 8), index = ReadBigEndian(header + 12);
+  return index >= sizeof(header) && index < size && count && count <= (index - sizeof(header)) / 9 &&
+         std::filesystem::file_size(file, ec) == size && !ec;
+}
+
+inline bool HasMovie(const std::filesystem::path& folder) {
+  std::error_code ec;
+  for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code entry_ec;
+    if (LowerName(it->path().extension().string()) == ".vp6" && it->is_regular_file(entry_ec) &&
+        it->file_size(entry_ec) > 0 && !entry_ec) return true;
+  }
+  return false;
+}
+
+inline LanguageData CheckLanguage(const std::filesystem::path& folder, const Language& language, bool same_program) {
+  LanguageData data{&language, DataState::kIncomplete, folder, {}, nullptr};
+  std::error_code ec;
+  if (std::filesystem::exists(folder / ".extracting", ec) || ec) return data;
   if (!same_program) {
     data.state = DataState::kOtherVersion;
     return data;
   }
-  const auto need = [&](std::string name) {
-    std::replace(name.begin(), name.end(), '\\', '/');
-    if (!data.missing.empty() || std::filesystem::exists(folder / name, ec)) return;
-    data.missing = name;
-    data.state = DataState::kIncomplete;
-  };
-  std::ifstream cfg(folder / (std::string(language.id) + ".cfg"));
+  data.missing = std::string(language.id) + ".cfg";
+  const auto path = folder / data.missing;
+  if (!std::filesystem::is_regular_file(path, ec) || std::filesystem::file_size(path, ec) > 65536) return data;
+  std::ifstream cfg(path);
+  std::vector<std::string> archives;
   for (std::string line; std::getline(cfg, line);) {
-    while (!line.empty() && std::isspace(uint8_t(line.back()))) line.pop_back();
-    if (!line.starts_with("add-big ")) continue;
-    const std::string name = line.substr(8);
-    need(name);
-    if (const size_t end = name.find("Audio.big"); end != std::string::npos) {
-      std::string speech = name.substr(0, end);
-      speech.erase(0, speech.find_last_of("\\/") + 1);
-      std::transform(speech.begin(), speech.end(), speech.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+    std::istringstream fields(line);
+    std::string command, name, extra;
+    if (!(fields >> command) || LowerName(command) != "add-big") continue;
+    if (!(fields >> name) || (fields >> extra)) return data;
+    std::replace(name.begin(), name.end(), '\\', '/');
+    const std::string key = LowerName(name);
+    if (!key.starts_with("data/") || !key.ends_with(".big") || key.size() <= 9 ||
+        key.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-", 5) != key.size() - 4) return data;
+    if (!ValidBig(folder / name)) {
+      data.missing = name;
+      return data;
+    }
+    archives.push_back(key);
+    if (key.ends_with("audio.big")) {
+      const auto speech = key.substr(5, key.size() - 5 - 9);
       if (speech != language.id) data.speech = FindLanguage(speech);
     }
   }
-  need("Data/movies");
-  // Ein abgebrochenes Auspacken einer .iso (rex/filesystem/first_launch.h) zählt nicht als vollständig.
-  if (std::filesystem::exists(folder / ".extracting", ec)) {
-    data.missing.clear();
-    data.state = DataState::kIncomplete;
+  if (cfg.bad()) return data;
+  const auto listed = [&](const std::string& name) {
+    return std::find(archives.begin(), archives.end(), name) != archives.end();
+  };
+  if (!listed("data/system.big") || !listed("data/game.big") || !listed("data/apt.big") ||
+      !listed("data/mapsmiscofficial.big")) return data;
+  if (std::string_view(language.folder) == "en-es" &&
+      (!listed(std::string("data/") + language.id + ".big") || !listed("data/englishaudio.big"))) return data;
+  if (!HasMovie(folder / "Data/movies")) {
+    data.missing = "Data/movies/*.vp6";
+    return data;
   }
+  data.missing.clear();
+  data.state = DataState::kReady;
   return data;
 }
 
@@ -117,10 +168,11 @@ inline bool HasProgram(const std::filesystem::path& folder) {
 }
 
 // Je Sprache der beste Fund, in der Reihenfolge von kLanguages. Sprachen ohne Daten stehen mit kMissing darin.
-inline std::vector<LanguageData> FindLanguages(const std::filesystem::path& program_folder) {
+inline std::vector<LanguageData> FindLanguages(const std::filesystem::path& program_folder,
+                                               const std::filesystem::path& explicit_root = {}) {
   std::vector<LanguageData> all;
   for (const Language& l : kLanguages) all.push_back({&l, DataState::kMissing, {}, {}, nullptr});
-  if (program_folder.empty()) return all;
+  if (program_folder.empty() && explicit_root.empty()) return all;
   const auto parent = program_folder.parent_path();
   std::vector<std::filesystem::path> folders;
   const auto add = [&](const std::filesystem::path& folder) {
@@ -131,17 +183,25 @@ inline std::vector<LanguageData> FindLanguages(const std::filesystem::path& prog
     for (const auto& inner : Subfolders(folder))
       if (HasProgram(inner)) folders.push_back(inner);
   };
-  add(program_folder / "game_root");
-  add(program_folder / "game");
-  for (const auto& games : {program_folder / "games", parent / "games"})
-    for (const auto& folder : Subfolders(games)) add(folder);
-  // Sonst irgendwo neben dem Programm. Dort liegen auch andere Spiele, daher zählt nur das passende Programm.
-  for (const auto& place : {program_folder, parent}) {
-    if (place == place.root_path()) continue;
-    for (const auto& folder : Subfolders(place))
-      if (HasProgram(folder) && SameProgram(folder / "default.xex")) folders.push_back(folder);
+  if (!explicit_root.empty()) {
+    if (HasProgram(explicit_root)) folders.push_back(explicit_root);
+  } else {
+    add(program_folder / "game_root");
+    add(program_folder / "game");
+    for (const auto& games : {program_folder / "games", parent / "games"})
+      for (const auto& folder : Subfolders(games)) add(folder);
+    if (HasProgram(program_folder)) folders.push_back(program_folder);
+    // Sonst irgendwo neben dem Programm. Dort liegen auch andere Spiele, daher zählt nur das passende Programm.
+    for (const auto& place : {program_folder, parent}) {
+      if (place == place.root_path()) continue;
+      for (const auto& folder : Subfolders(place))
+        if (HasProgram(folder) && SameProgram(folder / "default.xex")) folders.push_back(folder);
+    }
   }
+  std::vector<std::filesystem::path> checked;
   for (const auto& folder : folders) {
+    if (std::find(checked.begin(), checked.end(), folder) != checked.end()) continue;
+    checked.push_back(folder);
     std::error_code ec;
     const bool same = SameProgram(folder / "default.xex");
     for (LanguageData& best : all) {

@@ -1,0 +1,174 @@
+"""Specialize only the profiled EN/ES VP6 block jobs in private compiler inputs."""
+from collections import Counter
+from hashlib import sha256
+import re
+
+# Worker and exact generated body. Recheck new translations before using
+# register lifetimes or matching instructions by the original VMX comments.
+WORKERS = {
+    "82986FB8": "6f0e79032b37f9f3b9cd4bf58d2285d084ba7a678fc911d8bf59c1a4f6254944",
+    "82986C28": "1d323f4f82ddc9d3427654d7fa3ab65acd689478f8c9e5c74d6e2c7dfb2d12c5",
+    "82986CE0": "24fe1b7806a02993083c2aa27e3476db7465de77a08d24393354e9f742adde05",
+    "82986DA8": "8106fe9e55e65caa4f2f49f08cf0ac84ab845633e5047cd2da84f2a2dcb3b2ca",
+}
+
+OPS = ("vsraw128", "vaddsws", "vsubsws", "vcfpsxws128", "vcfpuxws128", "vcuxwfp128",
+       "vpkuwus128", "vperm128")
+PATTERN = re.compile(r"// (" + "|".join(OPS) +
+                     r") v(\d+),v(\d+),v?(\d+)(?:,v(\d+))?\n.*?(?=\n(?:\t//|loc_))", re.S)
+
+
+def neon(match, local):
+    op, dst, a, b, ctl = match.groups()
+
+    def reg(i):
+        return ("v" if i in local else "ctx.v") + i
+
+    dst, a = reg(dst), reg(a)
+    convert = op in ("vcfpsxws128", "vcfpuxws128", "vcuxwfp128")
+    refs = {dst, a}
+    if convert:
+        if b != "0":
+            raise ValueError("Scaled vector conversion")
+    else:
+        b = reg(b)
+        refs.add(b)
+    if ctl:
+        ctl = reg(ctl)
+        refs.add(ctl)
+    if refs != set(re.findall(r"(?:ctx\.)?v\d+(?=\.)", match[0])):
+        raise ValueError("Movie vector register mismatch")
+
+    if op == "vperm128":
+        # VMX selects the source with bit 4 and numbers bytes in reverse
+        # order inside each input. Ignore the high three control bits.
+        return (f"vst1q_u8({dst}.u8, vqtbl2q_u8(uint8x16x2_t{{{{vld1q_u8({a}.u8),vld1q_u8({b}.u8)}}}},"
+                f"veorq_u8(vandq_u8(vld1q_u8({ctl}.u8),vdupq_n_u8(31)),vdupq_n_u8(15))));")
+    if op == "vpkuwus128":
+        # Low half comes from the second operand in the host lane order.
+        return (f"vst1q_u16({dst}.u16, vcombine_u16(vqmovn_u32(vld1q_u32({b}.u32)),"
+                f"vqmovn_u32(vld1q_u32({a}.u32))));")
+    if op == "vcuxwfp128":
+        return (f"ctx.fpscr.enableFlushMode();\n\t"
+                f"vst1q_f32({dst}.f32,vcvtq_f32_u32(vld1q_u32({a}.u32)));")
+    if op == "vcfpuxws128":
+        return f"vst1q_u32({dst}.u32,vcvtq_u32_f32(vld1q_f32({a}.f32)));"
+    if op == "vcfpsxws128":
+        expr = f"vcvtq_s32_f32(vld1q_f32({a}.f32))"
+    else:
+        lhs, rhs = f"vld1q_s32({a}.s32)", f"vld1q_s32({b}.s32)"
+        if op == "vsraw128":
+            expr = f"vshlq_s32({lhs},vnegq_s32(vandq_s32({rhs},vdupq_n_s32(31))))"
+        else:
+            instr = {"vaddsws": "vqaddq_s32", "vsubsws": "vqsubq_s32"}[op]
+            expr = f"{instr}({lhs},{rhs})"
+    return f"vst1q_s32({dst}.s32,{expr});"
+
+
+def local_block(body, start, end):
+    """Keep intermediate VMX registers local to a straight-line IDCT path."""
+    begin = body.index(start) + len(start)
+    finish = body.index(end, begin)
+    block = body[begin:finish]
+    if any(word in block for word in ("goto ", "loc_", "return;", "__imp__")):
+        raise ValueError("Unexpected control flow in movie transform")
+    registers = sorted(set(re.findall(r"ctx\.(v\d+)\b", block)))
+    load = "".join(f"\n\tauto tmp_{v}=ctx.{v};" for v in registers)
+    save = "".join(f"\n\tctx.{v}=tmp_{v};" for v in registers)
+    block = re.sub(r"ctx\.(v\d+)\b", r"tmp_\1", block)
+    return body[:begin] + "\n\t{" + load + block + save + "\n\t}\n" + body[finish:]
+
+
+def interpolate(body, address):
+    """Fuse the eight byte-to-pixel operations for a VP6 motion row."""
+    label, left, right, dst, count = {
+        "82986C28": ("loc_82986C78:", 11, 10, "ctx.r11", "ctx.r10"),
+        "82986CE0": ("loc_82986D34:", 10, 9, "ctx.r9", "ctx.r10"),
+        "82986DA8": ("loc_82986E64:", 11, 10, "r30", "ctx.r11"),
+    }[address]
+    vertical = address == "82986CE0"
+    second = "ctx.r11.u32" if vertical else "ctx.r3.u32 + 1u"
+    advance = "ctx.r11.u64 += ctx.r5.u64;" if vertical else ""
+    if address == "82986C28":
+        store = """
+            auto floats = [](uint16x4_t v) {
+                return vrev32q_u8(vreinterpretq_u8_f32(vcvtq_f32_u32(vmovl_u16(v))));
+            };
+            vst1q_u8(out, floats(vget_low_u16(row)));
+            vst1q_u8(out+16, floats(vget_high_u16(row)));
+            ctx.r11.u64 += 32;"""
+    else:
+        store = f"""
+            vst1q_u8(out, vrev16q_u8(vreinterpretq_u8_u16(row)));
+            {dst}.u64 += 16;"""
+    # Byte coefficients in eighths give exact binary fractions. The bias
+    # and truncation in the original correspond to rounding up at half.
+    # Run the final row normally to reproduce all live VMX and scalar state.
+    prefix = f"""
+    {{
+        const float wb = ctx.v{right}.f32[0] * 8.f;
+        if (wb >= 0.f && wb <= 8.f && wb == float(unsigned(wb)) &&
+            ctx.v{left}.f32[0] == (8.f-wb)*.125f && {count}.u32 <= 16) {{
+            const auto a = vdup_n_u8(8u-unsigned(wb)), b = vdup_n_u8(unsigned(wb));
+            while ({count}.u32 > 1) {{
+                auto x = vld1_u8((const uint8_t*)REX_RAW_ADDR(ctx.r3.u32));
+                auto y = vld1_u8((const uint8_t*)REX_RAW_ADDR({second}));
+                auto row = vrshrq_n_u16(vmlal_u8(vmull_u8(x,a),y,b),3);
+                auto out = (uint8_t*)REX_RAW_ADDR({dst}.u32 & ~15u);
+                {store}
+                ctx.r3.u64 += ctx.r5.u64;
+                {advance}
+                --{count}.u64;
+            }}
+        }}
+    }}
+"""
+    start = body.index(label)
+    return body[:start] + prefix + body[start:]
+
+
+def prepare(gen, files, folder):
+    # Codegen can group identical functions into different numbered files.
+    # Work in definition order if more than one worker lands in the same unit.
+    pattern = re.compile(rb"DEFINE_REX_FUNC\(sub_(" + "|".join(WORKERS).encode() + rb")\)")
+    seen = Counter()
+    tuned = {}
+    for name in files:
+        data = (gen / name).read_bytes()
+        matches = pattern.findall(data)
+        if not matches:
+            continue
+        text = data.decode("utf-8").replace("\r\n", "\n")
+        for match in matches:
+            address = match.decode()
+            seen[address] += 1
+            text = lower(address, text)
+        tuned[name] = folder / ("movie-neon-" + name)
+        tuned[name].write_text(text, newline="\n")
+    if seen != Counter(WORKERS.keys()):
+        raise ValueError(f"Expected one definition of each movie worker, found {seen}")
+    return tuned
+
+
+def lower(address, text):
+    digest = WORKERS[address]
+    entry = f"DEFINE_REX_FUNC(sub_{address})"
+    head, body = text.split(entry)
+    body, separator, tail = body.partition("DEFINE_REX_FUNC")
+    if sha256(body.encode()).hexdigest() != digest:
+        raise ValueError(f"Unexpected movie translation for {address}, use the unmodified compiler path")
+    local = set(re.findall(r"PPCVRegister v(\d+)\{", body))
+    counts = Counter(m[1] for m in PATTERN.finditer(body))
+    if sum(counts.values()) != sum(body.count("// " + op + " ") for op in OPS):
+        raise ValueError("Incomplete movie instruction translation")
+    body = PATTERN.sub(lambda m: neon(m, local), body)
+    if address == "82986FB8":
+        body = local_block(body, "if (cr6.gt) goto loc_82988660;", "// b 0x82989358")
+        body = local_block(body, "loc_82988660:", "loc_82989358:")
+    else:
+        body = interpolate(body, address)
+    print(f"Movie job {address} NEON operations", dict(counts), flush=True)
+    # Keep the same strict floating point options and the rest of each unit
+    # at its normal optimization level.
+    return ("#include <arm_neon.h>\n" + head + '#pragma GCC push_options\n#pragma GCC optimize ("O3")\n'
+            + entry + body + "\n#pragma GCC pop_options\n" + separator + tail)

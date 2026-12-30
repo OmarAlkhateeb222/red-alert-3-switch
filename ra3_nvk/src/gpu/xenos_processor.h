@@ -11,6 +11,12 @@ class IndexedDrawProcessor : public rex::graphics::CommandProcessor {
  protected:
   using CommandProcessor::CommandProcessor;
   IndexedShaders shaders_;
+  struct Binding {
+    std::vector<uint32_t> guest,native;
+    rex::graphics::Shader* shader=nullptr;
+    uint64_t key=0;
+  };
+  std::array<std::array<Binding,32>,2> bindings_{};
   uint64_t vertexKey_=0,pixelKey_=0;
   std::vector<uint32_t> vertexWords_;
   virtual bool CaptureScreen(rex::graphics::xenos::PrimitiveType,uint32_t,bool,bool) { return false; }

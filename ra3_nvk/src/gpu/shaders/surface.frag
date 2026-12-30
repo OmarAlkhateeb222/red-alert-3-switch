@@ -14,6 +14,7 @@ layout(std140,binding=1) uniform SurfaceSys {
     uvec4 bools[2];
     uvec4 loops[8];
     vec4 teamColor;
+    vec4 mirror;
 } surface;
 layout(location=0) out vec4 color;
 void main() {
@@ -40,5 +41,6 @@ void main() {
                   (f==4 && a>ref) || (f==5 && a!=ref) || (f==6 && a>=ref);
         if (!pass) discard;
     }
+    if (surface.mirror.x>.5) texel.a=1.;
     color=texel;
 }

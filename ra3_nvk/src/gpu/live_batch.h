@@ -27,6 +27,9 @@ class LiveBatch {
   dk::Device device{};
   dk::Queue queue{};
   dk::UniqueMemBlock commands,data;
+  dk::UniqueMemBlock meshStorage;
+  bool triedMeshStorage=false;
+  uint64_t savedVertexBytes=0;
   dk::UniqueCmdBuf cmd;
   dk::UniqueMemBlock spareCommands,spareData;
   dk::UniqueCmdBuf spareCmd;
@@ -125,6 +128,7 @@ class LiveBatch {
     return bool(cmd);
   }
   uint32_t batches() const { return submissions; }
+  uint64_t savedBytes() const { return savedVertexBytes; }
   uint32_t pipelined() const { return overlaps; }
   bool retire() {
     if (!pending) return true;
@@ -299,7 +303,7 @@ class LiveBatch {
         !dst.vertex.shader.isValid() || !dst.pixel.shader.isValid() ||
         (!tex && second) || (tex && !tex->storage)) return false;
     const unsigned vb=vertices.size_bytes(), ib=src.indices.size()*2;
-    if (!begin(align(vb)+align(ib)+4096+768+(pixelBank ? 4096 : 0))) return false;
+    if (!begin((mesh && mesh->resident ? 0 : align(vb))+align(ib)+4096+768+(pixelBank ? 4096 : 0))) return false;
     if (decl || (dst.depth && !dst.raster.uiLayer)) uiOnly=false;
     const auto imageSet=data.getGpuAddr(),samplerSet=imageSet+samplerOffset;
     if (tex) {
@@ -316,8 +320,25 @@ class LiveBatch {
     const auto vertexBank=put(src.vertexConstants.data(),4096);
     // A flush in begin() invalidates all offsets, so check the batch here.
     DkBufExtents geometry{};
-    if (mesh && mesh->gpu && mesh->batch==submissions) geometry={mesh->gpu,vb};
-    else {
+    if (mesh && !triedMeshStorage) {
+      triedMeshStorage=true;
+      meshStorage=dk::MemBlockMaker(device,world::MeshCache::storageBytes).create();
+    }
+    if (mesh && mesh->resident) {
+      geometry={mesh->gpu,vb};
+      mesh->lastReader=submissions;
+      savedVertexBytes+=vb;
+    } else if (mesh && mesh->gpu && mesh->batch==submissions) {
+      geometry={mesh->gpu,vb};
+    } else if (mesh && meshStorage && mesh->writable(submissions,pending)) {
+      // The command list being recorded and the single fenced list may
+      // still reference an evicted mesh. In that case use the arena below.
+      std::memcpy(static_cast<uint8_t*>(meshStorage.getCpuAddr())+mesh->offset,vertices.data(),vb);
+      mesh->gpu=meshStorage.getGpuAddr()+mesh->offset;
+      mesh->lastReader=submissions;
+      mesh->occupied=mesh->resident=true;
+      geometry={mesh->gpu,vb};
+    } else {
       geometry=put(vertices.data(),vb);
       if (mesh) { mesh->gpu=geometry.addr; mesh->batch=submissions; }
     }

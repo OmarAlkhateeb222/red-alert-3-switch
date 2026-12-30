@@ -179,6 +179,10 @@ inline bool equalBytes(const std::byte* a,const std::byte* b,size_t size) {
     return vorrq_u8(vorrq_u8(diff(i),diff(i+16)),vorrq_u8(diff(i+32),diff(i+48)));
   };
   for (;size>=256;size-=256,a+=256,b+=256) {
+    if (size>=1024) {
+      __builtin_prefetch(a+768,0,0);
+      __builtin_prefetch(b+768,0,0);
+    }
     auto lo=vorrq_u8(line(0),line(64)),hi=vorrq_u8(line(128),line(192));
     if (vmaxvq_u8(vorrq_u8(lo,hi))) return false;
   }

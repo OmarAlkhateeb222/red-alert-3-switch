@@ -126,21 +126,33 @@ void main() {
     sea*=1.+.33*normal.x+.18*normal.y+.035*swell.x;
     sea=mix(seabed,sea,clamp(1.-exp2(-depth*.067),.13,.98));
 #ifdef WATER_SKY
-    // The ocean material adds the map environment at grazing angles.
-    // Approximate its 2.2 exponent by squaring, then compress bright peaks.
+    // Retain a sky response at the steep camera angles used in gameplay.
+    // The guest can bind a cleared environment while its sky pass is unavailable.
     vec3 env=clamp(texture(environment,r).rgb,0.,8.);
-    vec3 shine=env*env*sun*(.055+1.8*(1.-facing));
+    float grazing=1.-facing;
+    float glint=max(0.,dot(r,normalize(vec3(.32,.53,.79))));
+    glint*=glint;
+    glint*=glint;
+    glint*=glint;
+    glint*=glint;
+    float horizon=1.-clamp(r.z,0.,1.);
+    vec3 ambient=sky*(.17+.33*horizon);
+    vec3 shine=(max(env*env,ambient)*(.14+1.35*grazing*grazing)
+                +glint*(.11+.92*glint*glint*glint))*sun;
     vec3 lit=sea+(1.-sea)*shine/(1.+shine);
-    if ((int(water.w)&1)!=0) {
-        if (inside(mirrorUV)) {
-            vec2 uv=mirrorUV.xy/mirrorUV.z+.021*normal.xy;
-            vec4 image=textureLod(mirrorMap,clamp(uv,0.,1.),0.);
-            float coverage=clamp(max(image.a,max(image.r,max(image.g,image.b))),0.,1.);
-            lit=mix(lit,image.rgb,coverage*(.43+.28*(1.-facing)));
-        }
+    // A submitted mirror pass can cover just a few models. Test coverage
+    // per pixel so holes still reflect nearby piers and shoreline geometry.
+    vec4 image=vec4(0.);
+    if ((int(water.w)&1)!=0 && inside(mirrorUV)) {
+        vec2 uv=mirrorUV.xy/mirrorUV.z+.009*normal.xy;
+        image=textureLod(mirrorMap,clamp(uv,0.,1.),0.);
+    }
+    if (image.a>0.) {
+        // Linear filtering against transparent black already weights RGB.
+        lit+=(image.rgb-lit*image.a)*(.57+.23*grazing);
     } else {
         vec4 local=localReflection(screen,size,toEye.z,normal.xy);
-        lit=mix(lit,local.rgb,local.a*(.18+.37*(1.-facing)));
+        lit=mix(lit,local.rgb,local.a*(.33+.32*grazing));
     }
     foam=max(foam,wake*(.76+.18*swell.x));
 #else

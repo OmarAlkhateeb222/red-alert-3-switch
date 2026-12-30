@@ -32,6 +32,13 @@ with TemporaryDirectory(dir="out") as tmp:
         test = "tests/pipeline_test.cpp" if args.pipeline else "tests/xenos_test.cpp"
         subprocess.run([*compiler, test, "-o", checks], check=True)
         subprocess.run([checks], check=True, timeout=20)
+        if args.pipeline:
+            fast = dest / "constants"
+            fast.mkdir()
+            fast_compiler = compiler[:compiler.index("-DRA3_PIPELINE_TEST")]
+            subprocess.run([*fast_compiler, *xenos_build.replay_options(fast, switch_constants=True),
+                            test, "-o", checks], check=True)
+            subprocess.run([checks], check=True, timeout=20)
     subprocess.run([*compiler, "tests/texture_host.cpp", "-lSDL2", "-o", binary], check=True)
     for frag in ("quad.frag.glsl", "shader_0000000000000030.fast.frag.glsl"):
         subprocess.run([binary, dest / "host/quad.vert.glsl", dest / "host" / frag], check=True, timeout=20)

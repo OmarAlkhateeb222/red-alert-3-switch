@@ -32,6 +32,8 @@ class DekoIndexedProcessor final : public IndexedDrawProcessor {
   world::LightHistory light;
   world::Outlines outlines;
   world::WaterView mirror,wakes;
+  unsigned mirrorProbes=0;
+  bool probeMirror=false;
   world::Visibility fog;
   LiveTexture shroud;
   std::vector<uint32_t> visibility,uploadedVisibility;
@@ -59,6 +61,7 @@ class DekoIndexedProcessor final : public IndexedDrawProcessor {
   overlay::SceneView scene=overlay::SceneView::All;
   bool sampled=false,reportedGrid=false;
   std::array<LiveTexture,192> atlases{};
+  std::array<uint8_t,512> recentAtlas{};
   std::array<uint64_t,256> seen{};
   std::set<std::pair<uint64_t,uint64_t>> skipped;
   void logSkip(const char* reason,unsigned primitive);

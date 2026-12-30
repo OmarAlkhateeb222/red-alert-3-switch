@@ -602,11 +602,18 @@ int main(int argc,char** argv) {
     };
     large();
     mesh.cached->gpu=123;
+    assert(mesh.cached->offset>=world::MeshCache::smallBytes &&
+           mesh.cached->offset+65536<=world::MeshCache::storageBytes);
+    assert(mesh.cached->writable(20,true));
+    mesh.cached->resident=mesh.cached->occupied=true;
+    mesh.cached->lastReader=20;
+    assert(!mesh.cached->writable(20,false) && !mesh.cached->writable(21,true));
+    assert(mesh.cached->writable(21,false) && mesh.cached->writable(22,true));
     large();
-    assert(mesh.cached->gpu==123 && cache.hits==before+2);
+    assert(mesh.cached->resident && mesh.cached->gpu==123 && cache.hits==before+2);
     data[addr+65535]^=1;
     large();
-    assert(!mesh.cached->gpu && cache.hits==before+2);
+    assert(!mesh.cached->gpu && !mesh.cached->resident && !mesh.cached->writable(21,true) && cache.hits==before+2);
     data[addr+65535]^=1;
   }
   regs[XE_GPU_REG_PA_CL_VPORT_ZSCALE]=std::bit_cast<unsigned>(1.f);
@@ -697,7 +704,10 @@ int main(int argc,char** argv) {
     const auto wake=world::camera(local,world::Pass::Wake);
     assert(wake && wake->raster.width==256 && !wake->raster.depthWrite && wake->raster.blend==Blend::Additive);
     assert(!world::camera(local,world::Pass::Surface));
-    assert(world::camera(local,world::Pass::Surface,true));
+    const auto mirror=world::camera(local,world::Pass::Surface,true);
+    assert(mirror && mirror->raster.depthWrite && mirror->system[56]==1);
+    local[XE_GPU_REG_RB_COLOR_MASK]=0;
+    assert(!world::camera(local,world::Pass::Surface,true)->raster.writeMask);
     world::WaterView view;
     world::Bank bank{};
     auto set=[&](unsigned r,unsigned j,float v){bank[4*r+j]=std::bit_cast<uint32_t>(v);};

@@ -784,7 +784,7 @@ diff -ruN b/src/graphics/command_processor.cpp n/src/graphics/command_processor.
    return it != extended_register_values_.end() ? it->second : 0;
  }
  
-+#ifdef NDEBUG
++#if REX_PLATFORM_SWITCH || defined(NDEBUG)
 +static constexpr bool kCheckUnknownRegisters = false;
 +#else
 +static constexpr bool kCheckUnknownRegisters = true;
@@ -803,7 +803,37 @@ diff -ruN b/src/graphics/command_processor.cpp n/src/graphics/command_processor.
      REXGPU_DEBUG("GPU: Write to unknown register ({:04X} = {:08X})", index, value);
    }
  
-@@ -1097,7 +1104,13 @@
+@@ -506,5 +513,16 @@
+ void CommandProcessor::WriteRegistersFromMem(uint32_t start_index, uint32_t* base,
+                                              uint32_t num_registers) {
++#if REX_PLATFORM_SWITCH
++  // Only shader ALU, fetch, bool and loop constants have no MMIO side effects.
++  // Preserve the scalar path for crossing, scratch, coherence and LUT writes.
++  if (start_index >= 0x4000 && start_index < 0x4928 && num_registers <= 0x4928 - start_index) {
++    auto* dst = &register_file_->values[start_index];
++    for (uint32_t i = 0; i < num_registers; ++i) {
++      static_cast<volatile uint32_t*>(dst)[i] = memory::load_and_swap<uint32_t>(base + i);
++    }
++    return;
++  }
++#endif
+   for (uint32_t i = 0; i < num_registers; ++i) {
+     uint32_t data = memory::load_and_swap<uint32_t>(base + i);
+     WriteRegister(start_index + i, data);
+@@ -763,5 +781,12 @@
+   uint32_t base_index = (packet & 0x7FFF);
+   uint32_t write_one_reg = (packet >> 15) & 0x1;
++#if REX_PLATFORM_SWITCH
++  if (!write_one_reg && count >= 4 && base_index >= 0x4000 && base_index < 0x4928 &&
++      count <= 0x4928 - base_index) {
++    WriteRegisterRangeFromRing(reader, base_index, count);
++    return true;
++  }
++#endif
+   for (uint32_t m = 0; m < count; m++) {
+     uint32_t reg_data = reader->ReadAndSwap<uint32_t>();
+     uint32_t target_index = write_one_reg ? base_index : base_index + m;
+@@ -1097,7 +1122,13 @@
            // User wants it fast and dangerous.
            rex::thread::MaybeYield();
          } else {
@@ -817,7 +847,7 @@ diff -ruN b/src/graphics/command_processor.cpp n/src/graphics/command_processor.
          }
          rex::thread::SyncMemory();
          ReturnFromWait();
-@@ -1440,7 +1453,14 @@
+@@ -1440,7 +1471,14 @@
            xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type);
        draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
                                   is_indexed ? &index_buffer_info : nullptr, major_mode_explicit);

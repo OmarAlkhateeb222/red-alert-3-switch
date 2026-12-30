@@ -285,9 +285,17 @@ inline std::optional<frame::State> camera(const Registers& regs,Pass pass=Pass::
     const auto right=(r.x+r.width+1)/2,bottom=(r.y+r.height+1)/2;
     r.x/=2; r.y/=2; r.width=right-r.x; r.height=bottom-r.y;
     r.stencilWrite=0;
-    r.writeMask=15;
+    if (r.writeMask) r.writeMask=15;
     r.cull=RasterOptions::Cull::None;
-    if (!mirror) {
+    if (mirror) {
+      // The mirror starts at clear depth, without the guest depth prepass.
+      // Opaque texture alpha may contain a material mask, not coverage.
+      if (r.blend==RasterOptions::Blend::Replace) {
+        r.depthWrite=true;
+        sys[56]=1.f;
+      }
+    } else {
+      r.writeMask=15;
       r.blend=RasterOptions::Blend::Additive;
       r.depthWrite=false;
       r.depthFunc=7;
@@ -373,10 +381,18 @@ struct MeshCache {
     std::vector<uint32_t> packed;
     uint64_t gpu=0;
     uint32_t batch=0;
+    // Each entry owns one fixed slice. A source change invalidates gpu
+    // but must retain the last reader of the old slice until retirement.
+    uint32_t offset=0,lastReader=0;
+    bool resident=false,occupied=false;
+    bool writable(uint32_t current,bool pending) const {
+      return !occupied || (lastReader!=current && (!pending || lastReader+1!=current));
+    }
     uint32_t address=0;
     uint64_t used=0;
   };
   static constexpr size_t smallLimit=32768,largeLimit=131072;
+  static constexpr size_t smallBytes=32*4*smallLimit,storageBytes=smallBytes+4*4*largeLimit;
   using Set=std::array<Entry,4>;
   std::array<Set,32> small{};
   std::array<Set,4> large{};
@@ -392,6 +408,9 @@ struct MeshCache {
     }
     slot->used=++clock;
     slot->address=address;
+    const auto way=slot-set.data();
+    slot->offset=bytes<=smallLimit ? ((hash>>27)*4+way)*smallLimit
+                                  : smallBytes+((hash>>30)*4+way)*largeLimit;
     return *slot;
   }
 };
@@ -518,6 +537,7 @@ struct Declaration {
         }
         ++cache->misses;
         cached->gpu=0;
+        cached->resident=false;
         cached->layout=layout;
         cached->source.assign(data.begin(),data.end());
         if (cached->packed.capacity()<total) cached->packed=std::vector<uint32_t>(total);

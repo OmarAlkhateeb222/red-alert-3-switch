@@ -9,7 +9,19 @@ rex::graphics::Shader* IndexedDrawProcessor::LoadShader(rex::graphics::xenos::Sh
   using Stage=rex::graphics::xenos::ShaderType;
   auto& key=type==Stage::kVertex ? vertexKey_ : pixelKey_;
   key=0;
+  Binding* binding=nullptr;
   if (guest && words && words<=4096) {
+    if (type==Stage::kVertex || type==Stage::kPixel) {
+      // The guest frequently rebinds the same program. Address and length
+      // select a candidate only. Compare every byte, including fetch patches.
+      auto& bank=bindings_[type==Stage::kPixel];
+      binding=&bank[(((address>>2)^words)*2654435761u)>>27];
+      if (binding->guest.size()==words && !std::memcmp(binding->guest.data(),guest,4*words)) {
+        key=binding->key;
+        if (type==Stage::kVertex) vertexWords_=binding->native;
+        return binding->shader;
+      }
+    }
     ShaderId hash;
     for (auto b:std::as_bytes(std::span(guest,words))) hash.byte(std::to_integer<uint8_t>(b));
     key=hash.value;
@@ -23,6 +35,13 @@ rex::graphics::Shader* IndexedDrawProcessor::LoadShader(rex::graphics::xenos::Sh
       if constexpr (std::endian::native==std::endian::little)
         for (auto& word:vertexWords_) word=std::byteswap(word);
     }
+  }
+  if (binding) {
+    binding->guest.resize(words);
+    std::memcpy(binding->guest.data(),guest,words*4);
+    if (type==Stage::kVertex) binding->native=vertexWords_;
+    binding->key=key;
+    binding->shader=shader;
   }
   if (!shader) {
     // Keep startup logs bounded even if a missing program is bound every frame.

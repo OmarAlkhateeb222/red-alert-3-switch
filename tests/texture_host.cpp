@@ -504,6 +504,10 @@ int main(int argc, char** argv) {
           bank[90*4+3]=bank[93*4+3]=1.1f;
           require(render(0)==calm,"Offscreen water layers wrapped around");
           view[55]=0;
+          bank[90*4+3]=.5f;
+          glActiveTexture(GL_TEXTURE6);
+          const uint8_t clear[]={0,0,0,0};
+          glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,clear);
           // Use the Switch viewport convention. A red object above the
           // waterline should reflect downwards only when its depth matches.
           glClipControl(GL_UPPER_LEFT,GL_ZERO_TO_ONE);
@@ -528,6 +532,10 @@ int main(int argc, char** argv) {
             const int open=sample(.95f);
             require(sample(.43f)>open+14,"Missing projected reflection");
             require(sample(.03f)==open,"Foreground leaked into reflection");
+            view[55]=1;
+            require(sample(.43f)>open+14,"Empty mirror suppressed shoreline reflection");
+            require(sample(.03f)==open,"Empty mirror leaked foreground");
+            view[55]=0;
           }
           glClipControl(GL_LOWER_LEFT,GL_NEGATIVE_ONE_TO_ONE);
           bank[120*4+2]=bank[121*4+3]=bank[122*4+2]=0;

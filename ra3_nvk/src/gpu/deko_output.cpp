@@ -319,6 +319,7 @@ bool IndexedOutput::Upload(LiveTexture& texture,std::span<const uint32_t> data,b
   return Healthy() && ctx->batch.open(ctx->device,ctx->queue) && ctx->batch.upload(texture,data,moviePlane);
 }
 uint32_t IndexedOutput::Batches() const { return ctx ? ctx->batch.batches() : 0; }
+uint64_t IndexedOutput::SavedVertexBytes() const { return ctx ? ctx->batch.savedBytes() : 0; }
 uint32_t IndexedOutput::Pipelined() const { return ctx ? ctx->batch.pipelined() : 0; }
 bool IndexedOutput::RetireTexture(const LiveTexture& texture) {
   if (!Healthy()) return false;
@@ -498,6 +499,29 @@ std::span<const uint32_t> IndexedOutput::Readback() {
   ctx->cmd.copyImageToBuffer(dk::ImageView(ctx->target),{0,0,0,w,h,1},{ctx->readback.getGpuAddr(),0,0});
   if (!ctx->finish()) return {};
   return {static_cast<const uint32_t*>(ctx->readback.getCpuAddr()),w*h};
+}
+
+// Count the actual pixels of two small offscreen targets per launch. Do
+// this outside the hot draw path. No display readback or image file.
+void IndexedOutput::InspectMirror(uint32_t frame) {
+  constexpr unsigned n=world::oceanResolution;
+  if (!Healthy() || !ctx->mirrorStorage || !Flush() ||
+      !ctx->reserve(ctx->readback,n*n*4) || !ctx->begin()) return;
+  ctx->cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image);
+  ctx->cmd.copyImageToBuffer(dk::ImageView(ctx->mirror),{0,0,0,n,n,1},{ctx->readback.getGpuAddr(),0,0});
+  if (!ctx->finish()) return;
+  auto* pixels=static_cast<const uint32_t*>(ctx->readback.getCpuAddr());
+  unsigned lit=0,covered=0,center=0;
+  for (unsigned i=0;i<n*n;++i) {
+    const auto p=pixels[i];
+    if (p&0xf8f8f8u) {
+      ++lit;
+      if (i%n>=n/4 && i%n<3*n/4 && i/n>=n/4 && i/n<3*n/4) ++center;
+    }
+    covered+=(p>>24)>0;
+  }
+  std::fprintf(stderr,"[RA3 mirror] frame=%u pixels=%u lit=%u covered=%u center_lit=%u\n",
+               frame,n*n,lit,covered,center);
 }
 
 void IndexedOutput::SampleLayer(const char* layer,uint32_t frame) {

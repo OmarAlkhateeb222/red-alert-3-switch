@@ -117,6 +117,8 @@ bool DekoIndexedProcessor::SetupContext() {
   fogFrames=mirrorDraws=wakeDraws=waterMirrors=waterWakes=underwater=0;
   fogReady=fogChecked=false;
   mirror=wakes={};
+  mirrorProbes=0;
+  probeMirror=false;
   visibility.clear();
   uploadedVisibility.clear();
   outlines={};
@@ -138,6 +140,7 @@ void DekoIndexedProcessor::ShutdownContext() {
   active_vertex_shader_=nullptr;
   active_pixel_shader_=nullptr;
   shaders_.invalidateAddresses();
+  bindings_={};
   layouts.clear();
   scratch={};
   output.Flush();
@@ -334,13 +337,20 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     using F=screen::Format;
     const bool bc=tf.format==F::k_DXT1 || tf.format==F::k_DXT2_3 || tf.format==F::k_DXT4_5;
     if (!tf.base_address || tf.type!=screen::xe::FetchConstantType::kTexture) return nullptr;
-    LiveTexture* slot=nullptr;
-    for (auto& e:atlases) {
-      if (&e==pinned || &e==other) continue;
-      if (e.source.descriptor.base_address==tf.base_address) { slot=&e; break; }
-      if (!slot || e.source.used<slot->source.used) slot=&e;
+    // This only accelerates the LRU search. The descriptor, frame and
+    // guest byte checks below still decide whether a texture is valid.
+    auto& hint=recentAtlas[(tf.base_address*2654435761u)>>23];
+    auto* slot=&atlases[hint];
+    if (slot==pinned || slot==other || slot->source.descriptor.base_address!=tf.base_address) {
+      slot=nullptr;
+      for (auto& e:atlases) {
+        if (&e==pinned || &e==other) continue;
+        if (e.source.descriptor.base_address==tf.base_address) { slot=&e; break; }
+        if (!slot || e.source.used<slot->source.used) slot=&e;
+      }
+      if (!slot) return nullptr;
+      hint=uint8_t(slot-atlases.data());
     }
-    if (!slot) return nullptr;
     src.rgba.clear();
     const bool cube=index==4 && material && material->water();
     if (!((bc || cube) && slot->storage && slot->checked==swaps+1 &&
@@ -350,6 +360,15 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
                : !slot->source.prepare(tf,read,src,resident,bc)) return nullptr;
     }
     if (!src.rgba.empty()) {
+      if (cube && !waterDraws) {
+        unsigned lit=0,peak=0;
+        for (size_t i=0;i<src.rgba.size();i+=2) {
+          const auto rg=src.rgba[i];
+          const unsigned high=std::max({rg&65535u,rg>>16,src.rgba[i+1]&65535u});
+          if (high>=0x2400 && high<0x7c00) { ++lit; peak=std::max(peak,high); }
+        }
+        std::fprintf(stderr,"[RA3 sky] lit=%u peak_fp16=%04x\n",lit,peak);
+      }
       if (!material && tf.format==F::k_DXT4_5 && tf.swizzle==screen::xe::XE_GPU_TEXTURE_SWIZZLE_RGBA)
         padding+=ui::clearPadding(src.rgba);
       auto retire=[&](LiveTexture& entry) {
@@ -499,7 +518,16 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   if (material->water()) {
     haveWorld=true;
     if (sky) ++reflected;
-    if (sky && (unsigned(state->system[55])&1)) ++waterMirrors;
+    if (sky && (unsigned(state->system[55])&1)) {
+      ++waterMirrors;
+      if (!probeMirror && !mirror.reuse && mirrorProbes<2 && worldFrames>=(mirrorProbes ? 1500u : 320u)) {
+        probeMirror=true;
+        const auto& m=mirror.rows;
+        const auto& s=state->system;
+        std::fprintf(stderr,"[RA3 mirror] eye=%g,%g,%g uvw=%g,%g,%g,%g/%g,%g,%g,%g/%g,%g,%g,%g\n",
+                     s[56],s[57],s[58],m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10],m[11]);
+      }
+    }
     if (sky && (unsigned(state->system[55])&2)) ++waterWakes;
     ++waterDraws;
     if (!slot) ++waterFallbacks;
@@ -722,6 +750,10 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
       std::fprintf(stderr,"[RA3 boot] first three-plane movie frame presented\n");
   } else if (presentUi) {
     compositeOutlines();
+    if (probeMirror) {
+      output.InspectMirror(worldFrames);
+      ++mirrorProbes;
+    }
     if (traceLayers) {
       if (haveInfantry && (++infantryFrames==90 || infantryFrames==450))
         output.SampleLayer("infantry",infantryFrames);
@@ -744,6 +776,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
   else pacing.reset();
   pending.reset();
   sampled=false;
+  probeMirror=false;
   outlines={};
   haveInfantry=haveDetails=haveModels=false;
   const auto choice=overlay::CurrentScene();
@@ -773,7 +806,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  "bolts=%u lasers=%u lines=%u beam_fallback=%u beam_miss=%u "
                  "clip_writes=%u clip_tests=%u pipelined=%u props=%u cliffs=%u "
                  "video=%u changes=%u held_copies_saved=%u busy=%u mesh_hits=%u "
-                 "large_hits=%u mesh_misses=%u "
+                 "large_hits=%u mesh_misses=%u resident_kib=%llu "
                  "fog=%u mirror=%u wakes=%u water_mirror=%u water_wakes=%u underwater=%u "
                  "max_us=%llu ge50=%u ge100=%u light_n=%u light_us=%llu other_n=%u other_us=%llu\n",
                  uiFrames,uiDraws,cacheHits,uiMiss,(unsigned long long)(lastTick ? now-lastTick : 0),
@@ -784,7 +817,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  bolts,lasers,lines,beamFallbacks,beamMisses,
                  clipWrites,clipTests,output.Pipelined(),propDraws,cliffDraws,
                  movies,movieChanges,heldCopies,unsigned(pacing.busy),meshes.hits,
-                 meshes.largeHits,meshes.misses,
+                 meshes.largeHits,meshes.misses,(unsigned long long)(output.SavedVertexBytes()/1024),
                  fogFrames,mirrorDraws,wakeDraws,waterMirrors,waterWakes,underwater,
                  (unsigned long long)w.longest,w.over50,w.over100,w.lights,(unsigned long long)w.lightUs,
                  w.others,(unsigned long long)w.otherUs);

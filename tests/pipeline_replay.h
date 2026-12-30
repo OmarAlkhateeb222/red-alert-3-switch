@@ -48,9 +48,16 @@ class CommandProcessor {
   std::optional<IndexedUpload> uploaded;
   uint32_t selected=0;
   bool fault=false;
+#ifdef RA3_CONSTANT_TEST
+  bool ExecutePacketType0(memory::RingBuffer*,uint32_t);
+  unsigned scalar=0;
+#endif
   template<class... Args> void packetError(const Args&...) { fault=true; }
 
   void WriteRegister(uint32_t reg,uint32_t value) {
+#ifdef RA3_CONSTANT_TEST
+    ++scalar;
+#endif
     if (reg>=RegisterFile::kRegisterCount) fault=true;
     else (*register_file_)[reg]=value;
   }
@@ -88,6 +95,24 @@ class CommandProcessor {
   }
   ra3::gpu::IndexedShaders& catalog() {return shaders;}
   RegisterFile& registers() {return *register_file_;}
+#ifdef RA3_CONSTANT_TEST
+  bool constants(uint32_t start,bool single,unsigned expected) {
+    std::array<uint32_t,12> storage{};
+    memory::RingBuffer ring(reinterpret_cast<uint8_t*>(storage.data()),sizeof(storage));
+    ring.set_read_offset(9*4);
+    ring.set_write_offset(9*4);
+    std::array<uint32_t,7> input{};
+    for (unsigned i=0;i<input.size();++i) input[i]=std::byteswap(0x87654320u+i);
+    ring.Write(input.data(),sizeof(input));
+    scalar=0;
+    const unsigned header=(6u<<16)|(single ? 0x8000u : 0u)|start;
+    if (!ExecutePacketType0(&ring,header) || ring.read_count() || scalar!=expected) return false;
+    if (single) return registers()[start]==0x87654326u;
+    for (unsigned i=0;i<input.size();++i)
+      if (registers()[start+i]!=0x87654320u+i) return false;
+    return true;
+  }
+#endif
   uint32_t program() const {return selected;}
   std::expected<IndexedUpload,const char*> run(std::span<const uint32_t> stream) {
     selected=0;

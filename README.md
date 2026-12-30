@@ -8,7 +8,9 @@ I finally got Red Alert 3 running on my Switch! I used GPT-6.3 Astra with extra-
 
 **I reached Vladivostok on Switch.** I finished the first two Soviet missions and started building a base on the island in mission 3. The cutscene after mission 2 played in sync in my 0.26.2 test. The tutorials are playable, the commander video appears beside the minimap, and the cages around Natasha and the War Bears are visible. I haven't finished testing mission 3 or the rest of the campaign.
 
-The main branch builds **0.26.4** for testing in Vladivostok. The renderer now processes the game's separate reflection and wake draws, shades areas outside your army's vision and blends explosion frames from separate textures. Under sustained load it updates shadows and reflections less frequently. The visual changes and frame rate still need testing on Switch.
+The main branch builds **0.26.5** for testing in Vladivostok. It reuses unchanged model vertices on the GPU, speeds up shader rebinding and constant writes, and keeps the previous shadow resolution. Water can now reflect nearby scenery when the game's reflection texture has empty pixels. Both the appearance and the performance of this build still need checking on Switch.
+
+On [0.26.4](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/0974c08e78bb9c56ac0ab36e509f733619c946cd153d7d4ef0d878a8beb2d8b5), fog of war darkened the map correctly. I still couldn't see reflections, even though the renderer supplied a reflection texture for 12,352 of 12,960 water draws in the measured intervals.
 
 On [0.26.3](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/c672613f72cec34a3aac25a6c83d39111af39af0fa139d9062408455bca1515f) the shoreline looked right, but I couldn't see local reflections or ship wakes. Some explosions had black squares. Fog of war hid units without darkening the ground.
 
@@ -16,6 +18,9 @@ On [0.26.3](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/c672613f
 
 | Scene | Average FPS | Sample |
 | --- | ---: | ---: |
+| Vladivostok, 0.26.4 | 21.78 | 3,240 gameplay frames |
+| Vladivostok with infantry, 0.26.4 | 21.60 | 3,000 frames within the same run |
+| Vladivostok with electrical bolts, 0.26.4 | 17.82 | 600 frames within the same run |
 | Vladivostok, 0.26.3 | 22.16 | 7,080 gameplay frames |
 | Vladivostok with infantry, 0.26.3 | 21.74 | 6,300 frames within the same run |
 | Vladivostok with electrical bolts, 0.26.3 | 20.81 | 2,700 frames within the same run |
@@ -27,7 +32,7 @@ On [0.26.3](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/c672613f
 | Krasna-45, 0.26.0 | 28.55 | 4,680 gameplay frames |
 | Krasna-45, 0.25.0 | 24.90 | 11,760 gameplay frames |
 
-The 0.26.3 run had a median of 22.05 FPS over 118 intervals of 60 frames. None reached 29 FPS. The infantry and electrical bolt samples count intervals with at least one such draw and can overlap. The two runs covered different parts of the mission, with electrical bolts in 45 of 118 intervals on 0.26.3 and 30 of 156 on 0.26.2. They aren't a controlled benchmark.
+The 0.26.4 run had a median of 22.40 FPS over 54 intervals of 60 frames. None reached 29 FPS. In intervals with electrical bolts, frames that updated shadows averaged 71.63 ms and frames that reused them averaged 53.01 ms. The budget for 30 FPS is 33.33 ms. Infantry and bolt samples count intervals with at least one matching draw and can overlap. Each run covers different action, so the table alone can't measure the effect of a code change.
 
 This project builds on [Fishnoop/ra3-nx](https://github.com/Fishnoop/ra3-nx). It translates Xbox 360 PowerPC code to ARM64 ahead of time using ReXGlue and renders with deko3D. This fork adds its own renderer, settings overlay, Windows build tools and tests. Its version numbers are independent of upstream.
 

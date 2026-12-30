@@ -40,6 +40,13 @@ int main() {
 
   XboxFixture source;
   fixture::replay::CommandProcessor processor(source);
+#ifdef RA3_CONSTANT_TEST
+  check(processor.constants(0x4000,false,0) && processor.constants(0x4800,false,0) &&
+        processor.constants(0x4921,false,0),"wrapped shader constant banks");
+  check(processor.constants(0x4922,false,7) && processor.constants(0x3fff,false,7) &&
+        processor.constants(0x2000,false,7) && processor.constants(0x4000,true,7),
+        "crossing or repeated register writes bypassed scalar handler");
+#endif
   auto packets=streamFor(source);
   auto result=processor.run(packets);
   if (!result) check(false,result.error());

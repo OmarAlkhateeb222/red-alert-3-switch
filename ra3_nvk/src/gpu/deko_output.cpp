@@ -307,8 +307,11 @@ const IndexedOutput::WorldProgram* IndexedOutput::LookupWorld(const GenericVerte
     const auto file=directory+ProgramPair::file(vs.key,".gvert");
     const auto mapping=file.substr(0,file.size()-11)+".gmap";
     std::unique_ptr<FILE,decltype(&std::fclose)> f(std::fopen(mapping.c_str(),"rb"),&std::fclose);
-    if (!f || std::fread(entry.map.data(),1,vs.count*2,f.get())!=vs.count*2 ||
-        std::fgetc(f.get())!=EOF || !entry.vertex.load(ctx->device,file,0)) return nullptr;
+    if (!f || std::fread(entry.map.data(),1,vs.count*2,f.get())!=vs.count*2) return nullptr;
+    uint8_t tail[7];
+    const auto pages=world::NativeBank::pageMask({tail,std::fread(tail,1,sizeof(tail),f.get())});
+    if (!pages || std::ferror(f.get()) || !entry.vertex.load(ctx->device,file,0)) return nullptr;
+    entry.pages=*pages;
     entry.count=vs.count;
     return &entry;
   }
@@ -325,6 +328,7 @@ bool IndexedOutput::Upload(LiveTexture& texture,std::span<const uint32_t> data,b
   return Healthy() && ctx->batch.open(ctx->device,ctx->queue) && ctx->batch.upload(texture,data,moviePlane);
 }
 uint32_t IndexedOutput::Batches() const { return ctx ? ctx->batch.batches() : 0; }
+BatchStats IndexedOutput::BatchCounters() const { return ctx ? ctx->batch.counters() : BatchStats{}; }
 uint64_t IndexedOutput::SavedVertexBytes() const { return ctx ? ctx->batch.savedBytes() : 0; }
 const terrain::UploadCache& IndexedOutput::GridUploads() const {
   static const terrain::UploadCache empty;

@@ -25,6 +25,7 @@ class IndexedOutput {
     std::array<uint8_t,2*world::maxAttributes> map{};
     Program vertex;
     unsigned count=0;
+    uint16_t pages=0xffff;
   };
   const WorldProgram* LookupWorld(const GenericVertex& vs);
   void EndShadowFrame(bool keep=false);
@@ -37,6 +38,7 @@ class IndexedOutput {
   bool BeforeMovie();
   void SampleLayer(const char* layer,uint32_t frame);
   uint32_t Batches() const;
+  BatchStats BatchCounters() const;
   uint64_t SavedVertexBytes() const;
   const terrain::UploadCache& GridUploads() const;
   void InspectMirror(uint32_t frame);

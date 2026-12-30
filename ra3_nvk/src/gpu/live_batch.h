@@ -18,13 +18,14 @@ struct LiveTexture {
 };
 
 class LiveBatch {
-  static constexpr uint32_t capacity=16*1024*1024;
+  static constexpr uint32_t capacity=BatchLimits::capacity;
   using Table=TranslatedDraw::Table;
   // Descriptors have unique indices for the entire command list and are all
   // populated before submit. Never overwrite a slot until the queue retires it.
   static constexpr unsigned samplerOffset=Table::images*Table::count*sizeof(dk::ImageDescriptor);
   static constexpr unsigned reserved=(samplerOffset+Table::samplers*sizeof(dk::SamplerDescriptor)+255u)&~255u;
   static_assert(samplerOffset%DK_SAMPLER_DESCRIPTOR_ALIGNMENT==0 && reserved%256==0);
+  static_assert(reserved<capacity && Table::images*Table::count<=(1u<<20));
   const dk::Image *color=nullptr,*depth=nullptr;
   dk::Device device{};
   dk::Queue queue{};
@@ -65,6 +66,8 @@ class LiveBatch {
   const Program *lastVS=nullptr,*lastPS=nullptr;
   const world::Declaration* lastLayout=nullptr;
   DkBufExtents lastFetch{},lastSystem{};
+  DrawBindings lastBindings{};
+  BatchStats stats{};
   std::array<float,64> systemBytes{};
   uint32_t reusedLayouts=0,reusedSystems=0;
   RasterOptions lastRaster{};
@@ -103,7 +106,11 @@ class LiveBatch {
   }
   bool begin(unsigned bytes) {
     if (bytes>capacity-reserved) return false;
-    if ((used+bytes>capacity || draws>=Table::count) && !split()) return false;
+    if (BatchLimits::full(draws,used,bytes)) {
+      if (draws>=Table::count) ++stats.drawLimit;
+      else ++stats.byteLimit;
+      if (!split()) return false;
+    }
     if (!draws) {
       // deferFrame swaps both arenas. Resolve their addresses once per list.
       arena=static_cast<uint8_t*>(data.getCpuAddr());
@@ -167,6 +174,7 @@ class LiveBatch {
     return bool(cmd);
   }
   uint32_t batches() const { return submissions; }
+  BatchStats counters() const { return stats; }
   uint64_t savedBytes() const { return savedVertexBytes; }
   const terrain::UploadCache& gridUploads() const { return gridCache; }
   uint32_t pipelined() const { return overlaps; }
@@ -229,7 +237,7 @@ class LiveBatch {
   // Start a substantial light pass early. The CPU can prepare the main
   // camera in the other arena while the GPU draws the casters.
   bool finishShadows() {
-    return draws<Table::count/2 || !spareCmd || split();
+    return draws<BatchLimits::shadowStart || !spareCmd || split();
   }
   // A full-screen movie replaces the offscreen UI. Drop only an unfinished
   // UI list. Uploads, depth draws and scene copies must still be submitted.
@@ -400,21 +408,11 @@ class LiveBatch {
                4096+768+(pixelBank ? 4096 : 0))) return false;
     if (decl || (dst.depth && !dst.raster.uiLayer)) uiOnly=false;
     const auto imageSet=arenaGpu,samplerSet=imageSet+samplerOffset;
-    if (tex) {
-      auto* base=arena;
-      auto* images=base+draws*Table::images*sizeof(dk::ImageDescriptor);
-      auto store=[&](size_t n,const dk::ImageDescriptor& view) {
-        std::memcpy(images+n*sizeof(view),&view,sizeof(view));
-      };
-      store(0,tex->descriptor);
-      if (second) store(1,*second);
-      for (size_t i=0;i<extra.size();++i) store(2+i,*extra[i]);
-      tex->lastBatch=submissions;
-    }
     DkBufExtents vertexBank{};
     if (decl && decl->bank.source) {
       vertexBank={arenaGpu+used,4096};
       decl->bank.upload(arena+used);
+      if (decl->bank.pages!=0xffff) stats.savedPages+=16-std::popcount(decl->bank.pages);
       used+=4096;
     } else vertexBank=put(src.vertexConstants.data(),4096);
     // A flush in begin() invalidates all offsets, so check the batch here.
@@ -480,8 +478,25 @@ class LiveBatch {
     const auto* layout=packed ? decl->layout : nullptr;
     const bool sameLayout=sameState && layout && layout==lastLayout;
     const bool sameSystem=sameState && !std::memcmp(systemBytes.data(),dst.system.data(),256);
+    const auto primary=decl ? samplerIndex(tex) : 0u;
+    const std::array<unsigned,3> samplers{primary,aux1 ? samplerIndex(aux1) : primary,samplerIndex(aux2)};
+    // Descriptor objects are stable between uploads. Extra images and
+    // multistream ranges need their complete bindings on every draw.
+    const DrawBindings bindings{{extra.empty() ? tex : nullptr,second,samplers},
+                                packed && decl->buffers==1 ? geometry.addr : 0,indexRange.addr,vb};
+    const auto reuse=bindings.reuse(lastBindings,sameState,sameLayout);
+    if (tex && !reuse.images) {
+      auto* images=arena+draws*Table::images*sizeof(dk::ImageDescriptor);
+      auto store=[&](size_t n,const dk::ImageDescriptor& view) {
+        std::memcpy(images+n*sizeof(view),&view,sizeof(view));
+      };
+      store(0,tex->descriptor);
+      if (second) store(1,*second);
+      for (size_t i=0;i<extra.size();++i) store(2+i,*extra[i]);
+    }
+    if (tex) tex->lastBatch=submissions;
     NativeVertices native{};
-    if (packed && !vertexLayout(*decl,geometry.addr,native,sameLayout)) return false;
+    if (packed && !reuse.vertices && !vertexLayout(*decl,geometry.addr,native,sameLayout)) return false;
     TranslatedDraw draw{
       geometry,indexRange,
       {pixelBank ? put(src.pixelConstants.data(),4096) : vertexBank,
@@ -489,9 +504,8 @@ class LiveBatch {
       imageSet,samplerSet,
       dst.width,dst.height,vertexBank,sameLayout ? lastFetch : put(src.fetch->data(),512),
       dst.raster,second!=nullptr,extra.empty() ? 0u : unsigned(2+extra.size())};
-    const auto primary=decl ? samplerIndex(tex) : 0u;
-    const Table table{draws,sameTarget,tex!=nullptr,clear,
-                      {primary,aux1 ? samplerIndex(aux1) : primary,samplerIndex(aux2)},sameState,sameLayout,sameSystem};
+    const Table table{draws,sameTarget,tex!=nullptr,clear,samplers,sameState,sameLayout,sameSystem,
+                      !decl || pixelBank,reuse};
     if (!draw.submit(cmd,dst.vertex,dst.pixel,dst.target,dst.depth,packed ? &native : nullptr,&table)) {
       color=depth=nullptr;
       return false;
@@ -502,6 +516,10 @@ class LiveBatch {
     if (sameSystem) ++reusedSystems;
     else std::memcpy(systemBytes.data(),dst.system.data(),256);
     lastLayout=layout;
+    lastBindings=bindings;
+    stats.imageHits+=reuse.images;
+    stats.vertexHits+=reuse.vertices;
+    stats.indexHits+=reuse.indices;
     lastSystem=draw.uniforms[1];
     lastFetch=draw.fetch;
     color=&dst.target;

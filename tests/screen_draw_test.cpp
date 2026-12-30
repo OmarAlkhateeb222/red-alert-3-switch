@@ -1,4 +1,5 @@
 #include "world_draw.h"
+#include "batch_state.h"
 #include "image_pool.h"
 #include <cassert>
 #include <cstdio>
@@ -182,6 +183,63 @@ int main(int argc,char** argv) {
   }
   std::puts("PASS: quads, triangle lists, RGB10A2, flipped linear/tiled 4:2:0, endian, truncated and overlapping inputs.");
   using namespace ra3::gpu;
+  {
+    // A combat burst fits in one list. Bytes and slots are independent
+    // limits, and the large light pass can still start at the old threshold.
+    static_assert(BatchLimits::shadowStart==384);
+    unsigned used=512*1024;
+    for (unsigned i=0;i<900;++i) {
+      assert(!BatchLimits::full(i,used,8192));
+      used+=8192;
+    }
+    assert(BatchLimits::full(BatchLimits::slots,used,1));
+    assert(!BatchLimits::full(1,BatchLimits::capacity-256,256));
+    assert(BatchLimits::full(1,BatchLimits::capacity-256,257));
+    int tex=0,mask=0;
+    const DrawBindings first{{&tex,&mask,{1,2,0}},128,256,512};
+    auto match=first.reuse(first,true,true);
+    assert(match.images && match.vertices && match.indices);
+    auto reset=first.reuse(first,false,true);
+    assert(!reset.images && !reset.vertices && !reset.indices);
+    assert(!first.reuse(first,true,false).vertices);
+    auto next=first;
+    next.images.samplers[1]=0;
+    next.bytes+=4;
+    next.indices+=2;
+    auto changed=next.reuse(first,true,true);
+    assert(!changed.images && !changed.vertices && !changed.indices);
+    next=first;
+    next.images.second=nullptr;
+    next.vertices+=4;
+    auto different=next.reuse(first,true,true);
+    assert(!different.images && !different.vertices && different.indices);
+    assert(!DrawBindings{}.reuse({},true,true).images);
+    std::puts("PASS: combat burst, independent upload limits and binding invalidation.");
+  }
+  {
+    using BankView=world::NativeBank;
+    assert(BankView::pageMask({})==0xffff);
+    uint8_t tag[]={'C','1',0x81,0x40,0x7e,0xbf};
+    assert(BankView::pageMask(tag)==0x4081);
+    assert(!BankView::pageMask(std::span(tag).first(5)));
+    tag[3]^=1;
+    assert(!BankView::pageMask(tag));
+    world::Bank source{},out{};
+    std::array<uint32_t,16> camera{};
+    for (unsigned i=0;i<source.size();++i) source[i]=i+1;
+    camera.fill(77777);
+    for (unsigned mask:{0u,1u,0x80u,0x8000u,0x4081u,0xaaaaU,0x5555u,0xffffu}) {
+      for (bool shadow:{false,true}) {
+        out.fill(0xdeadbeef);
+        BankView{source.data(),shadow ? camera.data() : nullptr,uint16_t(mask)}.upload(out.data());
+        for (unsigned i=0;i<out.size();++i) {
+          const bool projected=shadow && i>=119*4 && i<123*4;
+          assert(out[i]==(projected ? 77777u : mask&(1u<<(i/64)) ? i+1 : 0xdeadbeefu));
+        }
+      }
+    }
+    std::puts("PASS: sparse constant pages, complete fallback and shadow projection.");
+  }
   {
     struct Block {
       std::unique_ptr<unsigned> size;

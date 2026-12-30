@@ -15,12 +15,14 @@ MESH = ("large_hits", "mesh_misses")
 RESIDENT = ("resident_kib",)
 MAPS = ("fog", "mirror", "wakes", "water_mirror", "water_wakes", "underwater")
 BATCH = ("splits", "kept_images", "reused_states")
+SUBMISSION = ("draw_limit", "byte_limit", "same_tex", "same_vb", "same_ib", "const_kib")
 TRANSFERS = ("sampler_reuses", "image_reuses", "direct_kib")
 GEOMETRY = ("index_hits", "index_misses", "index_bypass", "index_kib", "layout_hits", "system_hits",
             "shader_hits", "shader_misses")
 MOTION = ("moving_casters", "moving_frames", "hull_draws")
 GRID = ("grid_reuses", "grid_uploads", "grid_bypasses", "grid_kib")
-COUNTER_GROUPS = (RENDER, DETAIL, EFFECTS, SCENERY, MESH, RESIDENT, MAPS, MOTION, BATCH, TRANSFERS, GEOMETRY, GRID)
+COUNTER_GROUPS = (RENDER, DETAIL, EFFECTS, SCENERY, MESH, RESIDENT, MAPS, MOTION, BATCH, SUBMISSION,
+                  TRANSFERS, GEOMETRY, GRID)
 
 
 def ui_windows(lines):

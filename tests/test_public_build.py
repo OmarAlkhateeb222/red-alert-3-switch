@@ -12,9 +12,38 @@ import check_public
 import movie_simd
 import scene_perf
 import renderer_coverage
+from shader import world_effects
 
 
 class PublicBuildTests(unittest.TestCase):
+    def test_constant_pages(self):
+        head = "#version 460\nlayout(std140, binding = 0) uniform Consts { vec4 c[256]; };\n"
+        pages = world_effects.constant_pages
+        helpers = ("vec4 xmad(vec4 a, vec4 b, vec4 c) { return a * b + c; }\n"
+                   "float xmads(float a, float b, float c) { return a * b + c; }\n")
+        self.assertEqual(pages(head + helpers + "vec4 v = c[31];"), 2)
+        self.assertEqual(pages(head + helpers + "vec4 v = c[i];"), 0xffff)
+        self.assertEqual(pages(head + "vec4 a=c[0]+c[15]+c[16]+c[119]+c[255];"), 0x8083)
+        for expr in ("c[clamp(128 + a0, 0, 255)]", "c[4+i]", "c[256]", "c[010]", "f(c)"):
+            self.assertEqual(pages(head + "vec4 a=c[1]+" + expr + ";"), 0xffff)
+        self.assertEqual(pages(head + "#define BANK c\n"), 0xffff)
+        self.assertEqual(pages("vec4 a=c[2];"), 0xffff)
+
+    def test_world_fragment_bindings(self):
+        with TemporaryDirectory() as tmp:
+            for name, path in world_effects.generate(Path(tmp)).items():
+                if name != "beam":
+                    self.assertNotRegex(path.read_text(), r"binding\s*=\s*0\s*\)\s*uniform\s+\w+\s*\{", name)
+
+    def test_batch_counters(self):
+        def sample(n):
+            return [f"[RA3 layers] frames={n} interval_ms=2000",
+                    f"[RA3 scene] frames={n} models={n} batches={n} shadow={n}",
+                    f"[RA3 perf] lights={n} infantry=0 " + " ".join(
+                        f"{k}={n*i}" for i,k in enumerate(scene_perf.SUBMISSION,1))]
+        _, _, row = next(scene_perf.intervals(sample(60)+sample(120)))
+        self.assertEqual([row[k] for k in scene_perf.SUBMISSION], [60,120,180,240,300,360])
+
     def test_skipped_pairs(self):
         catalog={"ABC":{"second","first"}}
         lines=["[RA3 skip] ps=abc vs=def result=pair primitive=4 window=1280x720 mask=f",

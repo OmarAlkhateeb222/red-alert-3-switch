@@ -854,7 +854,7 @@ diff -ruN b/src/graphics/command_processor.cpp n/src/graphics/command_processor.
 +#if REX_PLATFORM_SWITCH
 +      // The backend reports distinct states. Avoid synchronous SD writes for every rejected point.
 +      static thread_local uint32_t failures = 0;
-+      if (!draw_succeeded && (++failures <= 16 || (failures & 4095) == 0)) {
++      if (!draw_succeeded && (++failures <= 16 || (failures & 65535) == 0)) {
 +        REXGPU_ERROR("Rejected GPU draw count: {}", failures);
 +#else
        if (!draw_succeeded) {

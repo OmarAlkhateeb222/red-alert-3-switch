@@ -216,8 +216,23 @@ struct Pacing {
 struct NativeBank {
   const uint32_t* source=nullptr;
   const uint32_t* projection=nullptr;
+  // Preserve the full hardware offsets. Each bit covers 16 vec4 registers.
+  // Unannotated programs and indirect indexing always receive every byte.
+  uint16_t pages=0xffff;
+  static std::optional<uint16_t> pageMask(std::span<const uint8_t> tail) {
+    if (tail.empty()) return 0xffff;
+    if (tail.size()!=6 || tail[0]!='C' || tail[1]!='1' ||
+        (tail[2]^tail[4])!=255 || (tail[3]^tail[5])!=255) return {};
+    return uint16_t(tail[2]|(tail[3]<<8));
+  }
   void upload(void* destination) const {
-    std::memcpy(destination,source,sizeof(Bank));
+    if (pages==0xffff) std::memcpy(destination,source,sizeof(Bank));
+    else {
+      for (unsigned bits=pages;bits;bits&=bits-1) {
+        const unsigned start=std::countr_zero(bits)*64;
+        std::memcpy(static_cast<uint32_t*>(destination)+start,source+start,256);
+      }
+    }
     if (projection) std::memcpy(static_cast<uint32_t*>(destination)+119*4,projection,16*4);
   }
 };

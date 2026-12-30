@@ -17,7 +17,7 @@ from nro_check import validate
 
 NAME = "ra3-first-boot"
 TITLE = "Command & Conquer: Red Alert 3"
-VERSION = "0.26.11"
+VERSION = "0.26.12"
 PLAIN = "fef867d5f6c0f02188aa29df563aea952983a73d27478fb12c9b728baa003462"
 
 
@@ -136,6 +136,8 @@ def package(work, arm, app, owner, files):
         terrain_grid.generate(shaders)
         for source in world_effects.ocean_vertices(Path(tmp), shaders):
             presentation.compile_dksh("uam", source, "vert", shaders / (source.name + ".dksh"))
+        verified = world_effects.annotate_maps(owner / "runtime-depth/host", shaders, Path(tmp))
+        print(f"Verified static constant pages for {verified} packaged vertex shaders.")
         fragments = world_effects.generate(Path(tmp))
         for source in (presentation.SOURCE / "movie.frag", presentation.SOURCE / "outline.frag", *fragments.values()):
             presentation.compile_dksh("uam", source, "frag", shaders / (source.name + ".dksh"))

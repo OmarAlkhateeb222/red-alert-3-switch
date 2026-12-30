@@ -225,6 +225,7 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
       if (layouts.size()<128) layouts.emplace(vertexKey_,Layout{vertexWords_,program,native});
     }
     if (native.tileGrid!=(material->pass==world::Pass::Ground)) return "terrain-pair";
+    native.bank.pages=program->pages;
     const bool ocean=native.vertexProgram==world::oceanVertex || native.vertexProgram==world::oceanNoFetch;
     if (ocean!=material->water()) return "water-pair";
     if (ocean) {
@@ -837,6 +838,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
     const uint64_t now=duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
     const auto& w=pacing.window;
     const auto& tiles=output.GridUploads();
+    const auto batch=output.BatchCounters();
     char row[2048];
     const auto n=std::snprintf(row,sizeof(row),
                  "[RA3 layers] frames=%u draws=%u hits=%u missed=%u interval_ms=%llu "
@@ -849,6 +851,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  "large_hits=%u mesh_misses=%u resident_kib=%llu "
                  "moving_casters=%u moving_frames=%u hull_draws=%u "
                  "splits=%u kept_images=%u reused_states=%u "
+                 "draw_limit=%u byte_limit=%u same_tex=%u same_vb=%u same_ib=%u const_kib=%llu "
                  "sampler_reuses=%u image_reuses=%u direct_kib=%llu "
                  "index_hits=%u index_misses=%u index_bypass=%u index_kib=%llu layout_hits=%u system_hits=%u "
                  "shader_hits=%u shader_misses=%u "
@@ -866,6 +869,8 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  meshes.largeHits,meshes.misses,(unsigned long long)(output.SavedVertexBytes()/1024),
                  movingCasters,movingFrames,hullDraws,
                  output.Splits(),output.KeptImages(),output.ReusedStates(),
+                 batch.drawLimit,batch.byteLimit,batch.imageHits,batch.vertexHits,batch.indexHits,
+                 (unsigned long long)(batch.savedPages/4),
                  samplerReuses,output.ReusedImages(),(unsigned long long)(directBytes/1024),
                  indexHits,indexMisses,indices.bypasses,(unsigned long long)(indexBytes/1024),
                  output.ReusedLayouts(),output.ReusedSystems(),

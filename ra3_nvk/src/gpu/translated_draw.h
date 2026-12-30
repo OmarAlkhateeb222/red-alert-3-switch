@@ -1,5 +1,6 @@
 #pragma once
 #include "dksh.h"
+#include "batch_state.h"
 #include "raster_options.h"
 #include <array>
 
@@ -16,7 +17,7 @@ struct NativeVertices {
 struct TranslatedDraw {
   enum class Clear { None,Color,Depth,ColorDepth,Light };
   struct Table {
-    static constexpr unsigned count=768;
+    static constexpr unsigned count=BatchLimits::slots;
     static constexpr unsigned images=9;
     static constexpr unsigned samplers=10;
     unsigned slot;
@@ -24,6 +25,8 @@ struct TranslatedDraw {
     Clear clear;
     std::array<unsigned,3> sampler{};
     bool sameState=false,sameLayout=false,sameSystem=false;
+    bool pixelBank=true;
+    DrawBindings::Reuse reuse{};
   };
   DkBufExtents vertices, indices;
   std::array<DkBufExtents,2> uniforms; // c[256], Sys
@@ -128,13 +131,16 @@ struct TranslatedDraw {
     }
     if (table && table->sameSystem) {
       cmd.bindUniformBuffers(DkStage_Vertex,0,{vertexConstants});
-      cmd.bindUniformBuffers(DkStage_Fragment,0,{uniforms[0]});
+      if (table->pixelBank) cmd.bindUniformBuffers(DkStage_Fragment,0,{uniforms[0]});
     } else {
       cmd.bindUniformBuffers(DkStage_Vertex,0,{vertexConstants,uniforms[1]});
-      cmd.bindUniformBuffers(DkStage_Fragment,0,uniforms);
+      // Native scene fragments use only Sys at binding 1. UI and translated
+      // effects retain the full pixel bank at binding 0.
+      if (table && !table->pixelBank) cmd.bindUniformBuffers(DkStage_Fragment,1,{uniforms[1]});
+      else cmd.bindUniformBuffers(DkStage_Fragment,0,uniforms);
     }
     if (fetch.size && !(table && table->sameLayout)) cmd.bindUniformBuffers(DkStage_Vertex,2,{fetch});
-    if (table && table->textured) {
+    if (table && table->textured && !table->reuse.images) {
       const auto i=table->slot;
       const auto handle=[&](unsigned n){
         return dkMakeTextureHandle(Table::images*i+n,n<3 ? table->sampler[n] : 0u);
@@ -161,14 +167,16 @@ struct TranslatedDraw {
         cmd.bindVtxAttribState({native->count,native->attributes.data()});
         cmd.bindVtxBufferState({native->streams,native->buffers.data()});
       }
-      for (unsigned i=0;i<native->streams;++i)
-        cmd.bindVtxBuffer(i,native->ranges[i].addr,native->ranges[i].size);
+      if (!table || !table->reuse.vertices) {
+        for (unsigned i=0;i<native->streams;++i)
+          cmd.bindVtxBuffer(i,native->ranges[i].addr,native->ranges[i].size);
+      }
     } else {
       cmd.bindVtxAttribState({attributes,attrs.data()});
       cmd.bindVtxBufferState({DkVtxBufferState{stride,0}});
       cmd.bindVtxBuffer(0,vertices.addr,vertices.size);
     }
-    cmd.bindIdxBuffer(DkIdxFormat_Uint16,indices.addr);
+    if (!table || !table->reuse.indices) cmd.bindIdxBuffer(DkIdxFormat_Uint16,indices.addr);
     if (sc.restart) cmd.setPrimitiveRestart(true,0xffffu);
     const auto type=sc.lines ? (sc.strip ? DkPrimitive_LineStrip : DkPrimitive_Lines)
                              : (sc.strip ? DkPrimitive_TriangleStrip : DkPrimitive_Triangles);

@@ -10,7 +10,7 @@ import subprocess
 from check_runtime import game_hooks, game_strings, new_files, runtime_flags
 
 
-def build(work, jobs, movie_neon=False):
+def build(work, jobs, movie_neon=False, mixer_locals=False):
     gen = work / "ra3/generated/default"
     folder = work / "arm64"
     folder.mkdir(exist_ok=True)
@@ -53,6 +53,9 @@ def build(work, jobs, movie_neon=False):
     if movie_neon:
         import movie_simd
         tuned = movie_simd.prepare(gen, files, folder)
+    if mixer_locals:
+        import mixer_locals as mixer
+        mixer.prepare(gen, files, folder, tuned)
 
     def compile_one(name):
         src = tuned.get(name, gen / name)
@@ -97,5 +100,6 @@ if __name__ == "__main__":
     parser.add_argument("work", type=Path)
     parser.add_argument("--jobs", type=int, default=7)
     parser.add_argument("--movie-neon", action="store_true", help="Use NEON for the profiled EN/ES movie workers")
+    parser.add_argument("--mixer-locals", action="store_true", help="Cache profiled mixer registers between calls")
     args = parser.parse_args()
-    build(args.work.resolve(), args.jobs, args.movie_neon)
+    build(args.work.resolve(), args.jobs, args.movie_neon, args.mixer_locals)

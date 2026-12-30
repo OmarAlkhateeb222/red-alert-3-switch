@@ -10,6 +10,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 import build
 import check_public
 import movie_simd
+import mixer_locals
 import scene_perf
 import renderer_coverage
 from shader import world_effects
@@ -157,6 +158,40 @@ loc_other:
         for bad in ("REX_CALL_FUNC(next);", "if (flag) return;", "__imp__next(ctx, base);"):
             with self.assertRaisesRegex(ValueError, "call boundary"):
                 movie_simd.scalar_locals(body.replace("return;", bad, 1))
+
+    def test_mixer_registers_and_call_boundaries(self):
+        from hashlib import sha256
+        body = """ {
+    REX_FUNC_PROLOGUE();
+    ctx.f1.u64 = ctx.r3.u64;
+    ctx.v4 = ctx.v11;
+    __imp__sub_12345678(ctx, base);
+    ctx.f1.u64 = ctx.lr;
+    return;"""
+        key = "12345678"
+        with patch.dict(mixer_locals.WORKERS, {key: sha256(body.encode()).hexdigest()}, clear=True):
+            with self.assertRaisesRegex(ValueError, "translation"):
+                mixer_locals.lower(key, body + " ")
+            with TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                filename = "slot.cpp"
+                original = folder / filename
+                original.write_text("original\n")
+                movie = folder / "movie.cpp"
+                movie.write_text("movie\nDEFINE_REX_FUNC(sub_" + key + ")" + body + "\n}\n", newline="\r\n")
+                tuned = {filename: movie}
+                mixer_locals.prepare(folder, [filename], folder, tuned)
+                code = tuned[filename].read_text()
+                self.assertTrue(code.startswith("movie\n"))
+                self.assertEqual(original.read_text(), "original\n")
+                self.assertIn("local_f1.u64 = ctx.lr;", code)
+                before, after = code.split("__imp__sub_12345678(ctx, base);")
+                for r in ("r3", "f1", "v4", "v11"):
+                    self.assertIn(f"ctx.{r} = local_{r};", before)
+                    self.assertIn(f"local_{r} = ctx.{r};", after)
+                    self.assertIn(f"ctx.{r} = local_{r};", after)
+                with self.assertRaisesRegex(ValueError, "one definition"):
+                    mixer_locals.prepare(folder, [], folder, {})
 
     def test_changed_worker_fails_before_rewriting(self):
         for address in movie_simd.WORKERS:

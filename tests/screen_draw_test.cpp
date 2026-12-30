@@ -1144,6 +1144,26 @@ int main(int argc,char** argv) {
     assert(world::visibilityPixels(tf,read,pixels) && pixels[5]==0xc000u);
     std::fill_n(data.begin()+addr,512,255);
     assert(!world::visibilityPixels(tf,read,pixels));
+    // Compare the direct Mykonos visibility path against the original
+    // full RGBA decode, including padding, both tile parities and BGRA.
+    for (unsigned i=0;i<512*512*3;++i) data[addr+i]=uint8_t((i*2654435761u)>>24);
+    for (unsigned side:{32u,96u,128u,256u,512u}) for (bool tiled:{false,true})
+      for (unsigned order=0;order<4;++order) for (bool bgra:{false,true}) {
+        auto fog4=descriptor(side,side,addr,Format::k_4_4_4_4);
+        fog4.pitch=tiled ? side/32+(side<128) : (side/128+1)*4;
+        fog4.tiled=tiled;
+        fog4.endianness=xe::Endian(order);
+        fog4.packed_mips=1;
+        if (bgra) fog4.swizzle=XE_GPU_MAKE_TEXTURE_SWIZZLE(B,G,R,1);
+        const auto full=color(fog4,read);
+        if (!full) std::fprintf(stderr,"Reference visibility %u tiled=%d: %s\n",side,tiled,full.error());
+        assert(full);
+        assert(world::visibilityPixels(fog4,read,pixels));
+        const auto* compact=reinterpret_cast<const uint8_t*>(pixels.data());
+        for (unsigned i=0;i<side*side;++i) assert(compact[i]==uint8_t((*full)[i]));
+        assert(!world::visibilityPixels(fog4,[&](uint32_t a,size_t n){return read(a,n-1);},pixels));
+      }
+    std::puts("PASS: 80 RGBA4 visibility maps match full decoding, including all endian modes.");
     std::puts("PASS: ocean cameras and retirement, underwater routing, visibility pitch and reversed depth.");
   }
   for (auto control:{0x400u,8u,0x706u}) {

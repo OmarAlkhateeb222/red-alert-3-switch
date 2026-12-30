@@ -89,6 +89,60 @@ struct Visibility {
   }
 };
 
+// RGBA4 visibility maps only need the red nibble. Read one 16-byte group
+// at a time, without allocating an RGBA image or changing the sample grid.
+inline void visibilityRow(uint8_t* out,const std::byte* src,unsigned groups,unsigned flip,
+                          const uint16_t* offsets) {
+  for (unsigned g=0;g<groups;++g) {
+    const auto* in=reinterpret_cast<const uint8_t*>(src)+(offsets ? offsets[g] : 16*g);
+#if defined(__aarch64__)
+    const auto pair=vld2_u8(in);
+    auto values=(flip&1) ? pair.val[1] : pair.val[0];
+    if (flip&2) values=vrev16_u8(values);
+    const auto lo=vand_u8(values,vdup_n_u8(15));
+    vst1_u8(out+8*g,vorr_u8(lo,vshl_n_u8(lo,4)));
+#else
+    for (unsigned i=0;i<8;++i) out[8*g+i]=(in[(2*i)^flip]&15)*17;
+#endif
+  }
+}
+
+template<class Read>
+bool visibility4(screen::Fetch tf,Read&& read,uint8_t* out,unsigned w,unsigned h) {
+  const auto sw=tf.swizzle;
+  const bool bgra=sw==XE_GPU_MAKE_TEXTURE_SWIZZLE(B,G,R,A) || sw==XE_GPU_MAKE_TEXTURE_SWIZZLE(B,G,R,1);
+  if ((!bgra && sw!=screen::xe::XE_GPU_TEXTURE_SWIZZLE_RGBA && sw!=XE_GPU_MAKE_TEXTURE_SWIZZLE(R,G,B,1))
+      || tf.num_format || tf.exp_adjust) return false;
+  const auto layout=texture::util::GetGuestTextureLayout(tf.dimension,tf.pitch,w,h,1,tf.tiled,
+                                                        tf.format,tf.packed_mips,true,0).base;
+  const auto src=read(uint32_t(tf.base_address)<<12,layout.level_data_extent_bytes);
+  const unsigned stride=layout.row_pitch_bytes;
+  if (src.empty() || src.size()!=layout.level_data_extent_bytes || stride<2*w) return false;
+  constexpr unsigned flips[]={0,1,3,2};
+  const unsigned flip=flips[unsigned(tf.endianness)]^unsigned(bgra);
+  if (!tf.tiled) {
+    if (stride%screen::xe::kTextureLinearRowAlignmentBytes || src.size()<(h-1)*stride+2*w) return false;
+    for (unsigned y=0;y<h;++y)
+      visibilityRow(out+w*y,src.data()+stride*y,w/8,flip,nullptr);
+    return true;
+  }
+  // For 16-bit texels a pair of 32x32 tiles is interleaved. Use the SDK
+  // for each origin and for the four contiguous groups in each tile row.
+  static const auto rows=[] {
+    std::array<std::array<uint16_t,4>,32> offsets{};
+    for (unsigned y=0;y<32;++y) for (unsigned i=0;i<4;++i)
+      offsets[y][i]=uint16_t(texture::util::GetTiledOffset2D(i*8,y,32,1));
+    return offsets;
+  }();
+  for (unsigned y=0;y<h;y+=32) for (unsigned x=0;x<w;x+=32) {
+    const unsigned start=texture::util::GetTiledOffset2D(x,y,stride/2,1);
+    if (start>src.size() || src.size()-start<3072) return false;
+    for (unsigned j=0;j<32;++j)
+      visibilityRow(out+w*(y+j)+x,src.data()+start,4,flip,rows[j].data());
+  }
+  return true;
+}
+
 // Preserve the red channel and row order, including padded linear maps.
 template<class Read>
 bool visibilityPixels(screen::Fetch tf,Read&& read,std::vector<uint32_t>& dst) {
@@ -101,6 +155,8 @@ bool visibilityPixels(screen::Fetch tf,Read&& read,std::vector<uint32_t>& dst) {
       if (!p->tiled && !p->flip) std::memcpy(out+w*y,p->bytes.data()+y*p->pitch,w);
       else for (unsigned x=0;x<w;++x) out[w*y+x]=uint8_t(p->sample(x,y));
     }
+  } else if (tf.format==screen::Format::k_4_4_4_4 && w%32==0 && h%32==0) {
+    if (!visibility4(tf,read,out,w,h)) return false;
   } else {
     auto pixels=screen::color(tf,read);
     if (!pixels || pixels->size()!=size_t(w)*h) return false;

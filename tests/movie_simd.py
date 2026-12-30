@@ -162,26 +162,31 @@ def interpolate(body, address):
     return body[:start] + prefix + body[start:]
 
 
-def scalar_locals(body):
-    """Keep volatile guest GPRs local between calls in the VP6 block decoder."""
+def register_locals(body, pattern):
+    """Keep guest registers local, synchronizing at every call and return."""
     # Guest byte loads/stores cannot alias the host CPU context. Make that
     # separation visible to GCC without assuming anything about the relative
     # addresses of the input, scratch space, coefficient tables and output.
-    gpr = re.compile(r"ctx\.(r(?:[3-9]|1[012]))\b")
-    registers = sorted(set(gpr.findall(body)))
+    register = re.compile(pattern)
+    registers = sorted(set(register.findall(body)))
     calls = re.compile(r"^[ \t]*__imp__sub_[0-9A-F]{8}\(ctx, base\);$", re.M)
     exits = re.compile(r"^[ \t]*return;$", re.M)
     if (not registers or not exits.search(body) or body.count("return") != len(exits.findall(body))
             or body.count("REX_FUNC_PROLOGUE();") != 1
-            or body.count("__imp__") != len(calls.findall(body)) or "REX_CALL" in body):
-        raise ValueError("Unexpected movie worker call boundary")
+            or body.count("__imp__") != len(calls.findall(body)) or "REX_CALL" in body
+            or re.search(r"\bctx\b(?!\.)", calls.sub("", body))):
+        raise ValueError("Unexpected worker call boundary")
     init = "".join(f"\n\tauto local_{r} = ctx.{r};" for r in registers)
     save = "".join(f"\n\tctx.{r} = local_{r};" for r in registers)
     load = "".join(f"\n\tlocal_{r} = ctx.{r};" for r in registers)
-    body = gpr.sub(r"local_\1", body)
+    body = register.sub(r"local_\1", body)
     body = body.replace("REX_FUNC_PROLOGUE();", "REX_FUNC_PROLOGUE();" + init)
     body = calls.sub(lambda m: save + "\n\t" + m[0].strip() + load, body)
     return exits.sub(save + "\n\treturn;", body)
+
+
+def scalar_locals(body):
+    return register_locals(body, r"ctx\.(r(?:[3-9]|1[012]))\b")
 
 
 def prepare(gen, files, folder):

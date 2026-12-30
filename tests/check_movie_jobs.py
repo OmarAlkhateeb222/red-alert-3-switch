@@ -21,7 +21,7 @@ STRIDE = 128
 
 
 class Runner:
-    def __init__(self, elf, tables):
+    def __init__(self, elf, tables, prefix="8298"):
         cpu = self.cpu = Uc(UC_ARCH_ARM64, UC_MODE_ARM)
         cpu.mem_map(0, 0x3000000)
         with elf.open("rb") as binary:
@@ -29,7 +29,7 @@ class Runner:
                 if part["p_type"] == "PT_LOAD":
                     cpu.mem_write(part["p_vaddr"], part.data())
         symbols = subprocess.check_output(["aarch64-none-elf-nm", "-n", elf], text=True)
-        self.pc = {name[4:]: int(addr, 16) for line in symbols.splitlines() if " sub_8298" in line
+        self.pc = {name[4:]: int(addr, 16) for line in symbols.splitlines() if " sub_" + prefix in line
                    for addr, _, name in [line.split()]}
         cpu.mem_map(CTX, 0x20000)
         cpu.mem_map(BASE, 0x80000)
@@ -47,12 +47,12 @@ class Runner:
             return
         self.count += size // 4
 
-    def run(self, name, regs, memory, coefficients):
+    def run(self, name, regs, memory, coefficients, *, context=bytes(4096), limit=100000):
         self.coefficients = coefficients
         self.count = 0
         cpu = self.cpu
         cpu.mem_write(BASE, memory)
-        cpu.mem_write(CTX, bytes(4096))
+        cpu.mem_write(CTX, context)
         cpu.mem_write(CTX+16, struct.pack("<Q", 0x7f000))  # guest r1
         for r, value in enumerate(regs, 3):
             cpu.mem_write(CTX+(0 if r == 3 else 8*r), struct.pack("<Q", value))
@@ -60,7 +60,7 @@ class Runner:
         cpu.reg_write(UC_ARM64_REG_X1, BASE)
         cpu.reg_write(UC_ARM64_REG_SP, CTX+0x1fff0)
         cpu.reg_write(UC_ARM64_REG_LR, STOP)
-        cpu.emu_start(self.pc[name], STOP, count=100000)
+        cpu.emu_start(self.pc[name], STOP, count=limit)
         assert cpu.reg_read(UC_ARM64_REG_PC) == STOP
         return cpu.mem_read(CTX, 4096), cpu.mem_read(BASE, len(memory))
 

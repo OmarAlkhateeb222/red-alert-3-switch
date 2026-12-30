@@ -23,6 +23,7 @@ struct TranslatedDraw {
     bool sameTarget,textured;
     Clear clear;
     std::array<unsigned,3> sampler{};
+    bool sameState=false;
   };
   DkBufExtents vertices, indices;
   std::array<DkBufExtents,2> uniforms; // c[256], Sys
@@ -86,41 +87,45 @@ struct TranslatedDraw {
         cmd.clearDepthStencil(true,sc.depthFunc==6 ? 0.f : 1.f,255,0);
       }
     }
-    cmd.setScissors(0, {sc.width ? DkScissor{sc.x,sc.y,sc.width,sc.height} : DkScissor{0,0,width,height}});
-    using Cull=RasterOptions::Cull;
-    const auto cull=sc.cull==Cull::Back ? DkFace_Back : sc.cull==Cull::Front ? DkFace_Front : DkFace_None;
-    cmd.bindRasterizerState(dk::RasterizerState{}.setCullMode(cull)
-                            .setFrontFace(sc.clockwise ? DkFrontFace_CW : DkFrontFace_CCW));
-    dk::DepthStencilState depthState{};
-    depthState.setDepthTestEnable(depth!=nullptr && !sc.uiLayer).setDepthWriteEnable(sc.depthWrite)
-              .setDepthCompareOp(compare[sc.depthFunc]);
-    if (depth && (sc.uiStencil || sc.stencilWrite)) {
-      constexpr DkStencilOp ops[]={DkStencilOp_Keep,DkStencilOp_Zero,DkStencilOp_Replace,DkStencilOp_Incr,
-                                  DkStencilOp_Decr,DkStencilOp_Invert,DkStencilOp_IncrWrap,DkStencilOp_DecrWrap};
-      if (sc.stencilFail>=8 || sc.stencilPass>=8 || sc.stencilFunc>=8) return false;
-      depthState.setStencilTestEnable(true).setStencilFrontPassOp(ops[sc.stencilPass])
-                .setStencilBackPassOp(ops[sc.stencilPass]).setStencilFrontFailOp(ops[sc.stencilFail])
-                .setStencilBackFailOp(ops[sc.stencilFail]).setStencilFrontCompareOp(compare[sc.stencilFunc])
-                .setStencilBackCompareOp(compare[sc.stencilFunc]);
-      cmd.setStencil(DkFace_FrontAndBack,sc.stencilWrite,sc.stencilRef,sc.stencilRead);
+    // Consecutive casters often use identical program and fixed-function
+    // state. Their model transforms, input streams and bindings stay live.
+    if (!table || !table->sameState) {
+      cmd.setScissors(0, {sc.width ? DkScissor{sc.x,sc.y,sc.width,sc.height} : DkScissor{0,0,width,height}});
+      using Cull=RasterOptions::Cull;
+      const auto cull=sc.cull==Cull::Back ? DkFace_Back : sc.cull==Cull::Front ? DkFace_Front : DkFace_None;
+      cmd.bindRasterizerState(dk::RasterizerState{}.setCullMode(cull)
+                              .setFrontFace(sc.clockwise ? DkFrontFace_CW : DkFrontFace_CCW));
+      dk::DepthStencilState depthState{};
+      depthState.setDepthTestEnable(depth!=nullptr && !sc.uiLayer).setDepthWriteEnable(sc.depthWrite)
+                .setDepthCompareOp(compare[sc.depthFunc]);
+      if (depth && (sc.uiStencil || sc.stencilWrite)) {
+        constexpr DkStencilOp ops[]={DkStencilOp_Keep,DkStencilOp_Zero,DkStencilOp_Replace,DkStencilOp_Incr,
+                                    DkStencilOp_Decr,DkStencilOp_Invert,DkStencilOp_IncrWrap,DkStencilOp_DecrWrap};
+        if (sc.stencilFail>=8 || sc.stencilPass>=8 || sc.stencilFunc>=8) return false;
+        depthState.setStencilTestEnable(true).setStencilFrontPassOp(ops[sc.stencilPass])
+                  .setStencilBackPassOp(ops[sc.stencilPass]).setStencilFrontFailOp(ops[sc.stencilFail])
+                  .setStencilBackFailOp(ops[sc.stencilFail]).setStencilFrontCompareOp(compare[sc.stencilFunc])
+                  .setStencilBackCompareOp(compare[sc.stencilFunc]);
+        cmd.setStencil(DkFace_FrontAndBack,sc.stencilWrite,sc.stencilRef,sc.stencilRead);
+      }
+      cmd.bindDepthStencilState(depthState);
+      cmd.bindColorWriteState(dk::ColorWriteState{}.setMask(0,sc.writeMask));
+      using Blend=RasterOptions::Blend;
+      cmd.bindColorState(dk::ColorState{}.setBlendEnable(0,sc.blend!=Blend::Replace));
+      if (sc.blend==Blend::Multiply) {
+        cmd.bindBlendStates(0,{dk::BlendState{}.setFactors(DkBlendFactor_Zero,DkBlendFactor_SrcColor,
+                                                          DkBlendFactor_Zero,DkBlendFactor_One)});
+      } else if (sc.blend==Blend::Additive || sc.blend==Blend::AlphaAdditive) {
+        const auto src=sc.blend==Blend::AlphaAdditive ? DkBlendFactor_SrcAlpha : DkBlendFactor_One;
+        cmd.bindBlendStates(0,{dk::BlendState{}.setFactors(src,DkBlendFactor_One,
+                                                         DkBlendFactor_Zero,DkBlendFactor_One)});
+      } else if (sc.blend!=Blend::Replace) {
+        const auto src=sc.blend==Blend::Straight ? DkBlendFactor_SrcAlpha : DkBlendFactor_One;
+        cmd.bindBlendStates(0,{dk::BlendState{}.setFactors(src,DkBlendFactor_InvSrcAlpha,
+                                                         DkBlendFactor_One,DkBlendFactor_InvSrcAlpha)});
+      }
+      cmd.bindShaders(DkStageFlag_GraphicsMask, {&vs.shader,&ps.shader});
     }
-    cmd.bindDepthStencilState(depthState);
-    cmd.bindColorWriteState(dk::ColorWriteState{}.setMask(0,sc.writeMask));
-    using Blend=RasterOptions::Blend;
-    cmd.bindColorState(dk::ColorState{}.setBlendEnable(0,sc.blend!=Blend::Replace));
-    if (sc.blend==Blend::Multiply) {
-      cmd.bindBlendStates(0,{dk::BlendState{}.setFactors(DkBlendFactor_Zero,DkBlendFactor_SrcColor,
-                                                        DkBlendFactor_Zero,DkBlendFactor_One)});
-    } else if (sc.blend==Blend::Additive || sc.blend==Blend::AlphaAdditive) {
-      const auto src=sc.blend==Blend::AlphaAdditive ? DkBlendFactor_SrcAlpha : DkBlendFactor_One;
-      cmd.bindBlendStates(0,{dk::BlendState{}.setFactors(src,DkBlendFactor_One,
-                                                       DkBlendFactor_Zero,DkBlendFactor_One)});
-    } else if (sc.blend!=Blend::Replace) {
-      const auto src=sc.blend==Blend::Straight ? DkBlendFactor_SrcAlpha : DkBlendFactor_One;
-      cmd.bindBlendStates(0,{dk::BlendState{}.setFactors(src,DkBlendFactor_InvSrcAlpha,
-                                                       DkBlendFactor_One,DkBlendFactor_InvSrcAlpha)});
-    }
-    cmd.bindShaders(DkStageFlag_GraphicsMask, {&vs.shader,&ps.shader});
     cmd.bindUniformBuffers(DkStage_Vertex,0,{vertexConstants,uniforms[1]});
     if (fetch.size) cmd.bindUniformBuffers(DkStage_Vertex,2,{fetch});
     cmd.bindUniformBuffers(DkStage_Fragment,0,uniforms);

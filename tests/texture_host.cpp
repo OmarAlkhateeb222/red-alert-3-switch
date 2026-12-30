@@ -650,6 +650,11 @@ int main(int argc, char** argv) {
       require(std::abs(blue-(x<256 ? 127 : 72))<=1,"Wrong lit or shadowed ground");
     }
     std::puts("PASS: projected light depth, cleared map and shadowed half of the grid.");
+    // Each screen pixel samples two columns at 1024. Adjacent half-covered
+    // casters on different maps must produce a single fully dark pixel.
+    std::array<float,1024> column{};
+    column.fill(.2f);
+    glTexSubImage2D(GL_TEXTURE_2D,0,220,0,1,1024,GL_RED,GL_FLOAT,column.data());
     GLuint moving;
     glGenTextures(1,&moving);
     glActiveTexture(GL_TEXTURE2);
@@ -659,22 +664,27 @@ int main(int argc, char** argv) {
     view[11]=3;
     bind(1,GL_UNIFORM_BUFFER,view,sizeof(view));
     for (unsigned frame=0;frame<2;++frame) {
-      std::vector<float> dynamicDepth(512*512,1.f);
+      std::vector<float> dynamicDepth(1024*1024,1.f);
       const unsigned left=32+128*frame;
-      for (unsigned i=0;i<dynamicDepth.size();++i)
-        if ((i%512>=left && i%512<left+64) || i%512>384) dynamicDepth[i]=.2f;
-      glTexImage2D(GL_TEXTURE_2D,0,GL_R32F,512,512,0,GL_RED,GL_FLOAT,dynamicDepth.data());
+      for (unsigned i=0;i<dynamicDepth.size();++i) {
+        const unsigned x=i%1024;
+        if ((x>=2*left && x<2*(left+64)) || x>768 || x==221 || x==225) dynamicDepth[i]=.2f;
+      }
+      glTexImage2D(GL_TEXTURE_2D,0,GL_R32F,1024,1024,0,GL_RED,GL_FLOAT,dynamicDepth.data());
       glClear(GL_COLOR_BUFFER_BIT);
       glDrawElements(GL_TRIANGLES,GLsizei(indices.size()),GL_UNSIGNED_SHORT,nullptr);
       glReadPixels(0,0,512,512,GL_RGBA,GL_UNSIGNED_BYTE,result.data());
       require(glGetError()==GL_NO_ERROR,"Moving shadow readback");
+      auto blue=[&](unsigned x){return int((result[512*256+x]>>16)&255);};
+      require(std::abs(blue(110)-72)<=1 && std::abs(blue(112)-100)<=1 && blue(113)==127,
+              "Full-resolution adjacent or single-texel caster coverage");
       for (unsigned x:{64u,192u,312u,410u}) {
         const bool dark=x>=256 || (x>=left && x<left+64);
         require(std::abs(int((result[512*256+x]>>16)&255)-(dark ? 72 : 127))<=1,
                 "Stale, missing or double-dark moving shadow");
       }
     }
-    std::puts("PASS: moving shadow follows a caster, clears its old position and preserves scenery.");
+    std::puts("PASS: 1024-square moving shadow, single-texel edges, adjacent casters and no stale position.");
   } else if (std::string(argv[3])=="--infantry" || std::string(argv[3])=="--team") {
     const bool infantry=std::string(argv[3])=="--infantry";
     glGenTextures(2,textures);

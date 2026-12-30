@@ -11,7 +11,6 @@ namespace xe=rex::graphics::xenos;
 namespace reg=rex::graphics::reg;
 using screen::Registers;
 constexpr unsigned shadowSize=1024;
-constexpr unsigned mobileShadowSize=shadowSize/2;
 // Pixel programs from Objects (including treads), Infantry and the two W3D
 // families. Buildings, cliffs and foliage remain in the scenery map.
 inline bool mobileCaster(uint64_t pixel) {
@@ -214,6 +213,16 @@ struct Pacing {
 
 // Keep the light map and its receiver matrix together. Reusing the image with
 // a new camera's transform would make the shadows slide while panning.
+// A shadow draw consumes its register view synchronously, before the next
+// command packet. Only the final copy goes into the GPU recording arena.
+struct CasterBank {
+  const uint32_t* source=nullptr;
+  const uint32_t* projection=nullptr;
+  void upload(void* destination) const {
+    std::memcpy(destination,source,sizeof(Bank));
+    if (projection) std::memcpy(static_cast<uint32_t*>(destination)+119*4,projection,16*4);
+  }
+};
 struct LightHistory {
   unsigned remaining=0;
   bool rendered=false,valid=false,ground=false;
@@ -223,11 +232,11 @@ struct LightHistory {
   bool reuse() const { return remaining!=0; }
   // A cached receiver uses the matching light camera. Replace only its
   // projection rows. Model and bone transforms at c124+ must stay live.
-  void caster(Bank& bank) {
-    auto* at=bank.data()+119*4;
-    if (reuse() && cameraReady) std::copy(camera.begin(),camera.end(),at);
+  void caster(CasterBank& bank) {
+    bank.projection=nullptr;
+    if (reuse() && cameraReady) bank.projection=camera.data();
     else if (!cameraReady) {
-      std::copy_n(at,16,camera.begin());
+      std::copy_n(bank.source+119*4,16,camera.begin());
       cameraReady=true;
     }
   }
@@ -418,12 +427,14 @@ struct MeshCache {
   std::array<Set,4> large{};
   uint64_t clock=0;
   uint32_t hits=0,largeHits=0,misses=0;
-  Entry& slot(uint32_t address,size_t bytes) {
-    const unsigned hash=(address>>2)*2654435761u;
+  Entry& slot(uint32_t address,size_t bytes,const Layout& layout) {
+    // Colour and shadow declarations often fetch different spans from one
+    // buffer. Give both an entry so neither invalidates the other's upload.
+    const unsigned hash=((address>>2) ^ (unsigned(bytes)*0x85ebca6bu))*2654435761u;
     auto& set=bytes<=smallLimit ? small[hash>>27] : large[hash>>30];
     auto* slot=&set.front();
     for (auto& e:set) {
-      if (e.used && e.address==address) { slot=&e; break; }
+      if (e.used && e.address==address && e.source.size()==bytes && e.layout==layout) { slot=&e; break; }
       if (e.used<slot->used) slot=&e;
     }
     slot->used=++clock;
@@ -450,6 +461,7 @@ struct Declaration {
   uint64_t vertexProgram=0;
   MeshCache* cache=nullptr;
   mutable MeshCache::Entry* cached=nullptr;
+  CasterBank caster{};
 
   static unsigned width(Format format) {
     switch (format) {
@@ -546,7 +558,7 @@ struct Declaration {
           if (a.format==Format::k_10_11_11 || a.format==Format::k_11_11_10)
             layout.normals[n]=1+2*a.offset+unsigned(a.format==Format::k_11_11_10);
         }
-        cached=&cache->slot(uint32_t(addr),data.size());
+        cached=&cache->slot(uint32_t(addr),data.size(),layout);
         // Addresses can be recycled. Check every byte and the full packing
         // layout before reusing a decoded stream or its current GPU upload.
         if (cached->layout==layout && cached->source.size()==data.size() &&

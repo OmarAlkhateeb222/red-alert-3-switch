@@ -280,9 +280,15 @@ int main(int argc,char** argv) {
     std::array<uint32_t,1024> caster{};
     for (unsigned f=1;f<=12;++f) {
       caster.fill(f);
-      reuse.caster(caster);
-      assert(caster[119*4]==1+(f-1)/6*6 && caster[122*4+3]==caster[119*4]);
-      assert(caster[124*4]==f && caster[180*4]==f);
+      world::CasterBank view{caster.data()};
+      reuse.caster(view);
+      world::Bank uploaded{};
+      view.upload(uploaded.data());
+      for (unsigned i=0;i<uploaded.size();++i) {
+        const bool camera=i>=119*4 && i<123*4;
+        assert(uploaded[i]==(camera ? 1+(f-1)/6*6 : f));
+        assert(caster[i]==f);
+      }
       reuse.rendered=reuse.ground=true;
       reuse.terrain(caster);
       assert(reuse.advance(true,true)==(f%6!=0));
@@ -481,6 +487,15 @@ int main(int argc,char** argv) {
   regs[XE_GPU_REG_VGT_INDX_OFFSET]=2;
   assert(ui::candidate(regs,P::kTriangleList,6,false,false));
   assert(ui::geometry(regs,decl,read,batch) && batch.vertices[0]==2 && batch.vertices[60]==7);
+  {
+    const auto expected=batch.vertexConstants;
+    batch.vertexConstants.fill(0x1257ab78);
+    world::CasterBank caster{};
+    assert(ui::geometry(regs,decl,read,batch,false,false,false,false,&caster.source));
+    assert(caster.source && batch.vertexConstants[700]==0x1257ab78);
+    caster.upload(batch.vertexConstants.data());
+    assert(batch.vertexConstants==expected);
+  }
   regs[XE_GPU_REG_VGT_INDX_OFFSET]=3;
   assert(!ui::geometry(regs,decl,read,batch));
   regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(4u<<16)|(2u<<6)|unsigned(P::kQuadList);
@@ -640,9 +655,14 @@ int main(int argc,char** argv) {
     assert(mesh.cached->writable(21,false) && mesh.cached->writable(22,true));
     large();
     assert(mesh.cached->resident && mesh.cached->gpu==123 && cache.hits==before+2);
+    auto* full=mesh.cached;
+    assert(mesh.unpackRange(regs,0,4094,read,batch.vertices,batch.fetch.emplace()));
+    assert(mesh.cached!=full && mesh.cached->offset!=full->offset);
+    large();
+    assert(mesh.cached==full && mesh.cached->gpu==123 && cache.hits==before+3);
     data[addr+65535]^=1;
     large();
-    assert(!mesh.cached->gpu && !mesh.cached->resident && !mesh.cached->writable(21,true) && cache.hits==before+2);
+    assert(!mesh.cached->gpu && !mesh.cached->resident && !mesh.cached->writable(21,true) && cache.hits==before+3);
     data[addr+65535]^=1;
   }
   regs[XE_GPU_REG_PA_CL_VPORT_ZSCALE]=std::bit_cast<unsigned>(1.f);

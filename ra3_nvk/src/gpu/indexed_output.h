@@ -39,7 +39,10 @@ class IndexedOutput {
   uint32_t Batches() const;
   uint64_t SavedVertexBytes() const;
   void InspectMirror(uint32_t frame);
-  bool RetireTexture(const LiveTexture& texture);
+  bool RetireTexture(LiveTexture& texture);
+  uint32_t Splits() const;
+  uint32_t KeptImages() const;
+  uint32_t ReusedStates() const;
   bool PresentUi(bool gameplay);
   uint32_t Pipelined() const;
   bool Outline(const world::Outlines& selection,const world::Visibility& fog,LiveTexture* shroud);

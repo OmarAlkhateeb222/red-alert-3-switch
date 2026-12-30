@@ -63,7 +63,8 @@ inline std::pair<unsigned,unsigned> indices16(const std::byte* src,std::span<uin
 // wrap at 24 bits, so a negative base may cancel an unsigned DMA index.
 template<class Declaration,class Read>
 bool geometry(const Registers& regs,const Declaration& decl,Read&& read,IndexedUpload& out,
-              bool allowQuads=false,bool copyPixelBank=true,bool allowStrips=false,bool allowLines=false) {
+              bool allowQuads=false,bool copyPixelBank=true,bool allowStrips=false,bool allowLines=false,
+              const uint32_t** directBank=nullptr) {
   using namespace rex::graphics;
   const auto draw=regs.Get<reg::VGT_DRAW_INITIATOR>();
   const unsigned count=draw.num_indices;
@@ -141,7 +142,9 @@ bool geometry(const Registers& regs,const Declaration& decl,Read&& read,IndexedU
   // when the guest size register only describes the last uploaded range.
   const auto vs=regs.Get<reg::SQ_VS_CONST>().base,ps=regs.Get<reg::SQ_PS_CONST>().base;
   if (vs>256 || ps>256) return false;
-  std::memcpy(out.vertexConstants.data(),&regs[XE_GPU_REG_SHADER_CONSTANT_000_X+4*vs],4096);
+  const auto* constants=&regs[XE_GPU_REG_SHADER_CONSTANT_000_X+4*vs];
+  if (directBank) *directBank=constants;
+  else std::memcpy(out.vertexConstants.data(),constants,4096);
   if (copyPixelBank) std::memcpy(out.pixelConstants.data(),&regs[XE_GPU_REG_SHADER_CONSTANT_000_X+4*ps],4096);
   return true;
 }

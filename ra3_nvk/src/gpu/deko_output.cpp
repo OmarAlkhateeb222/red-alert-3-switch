@@ -327,11 +327,11 @@ bool IndexedOutput::Upload(LiveTexture& texture,std::span<const uint32_t> data,b
 uint32_t IndexedOutput::Batches() const { return ctx ? ctx->batch.batches() : 0; }
 uint64_t IndexedOutput::SavedVertexBytes() const { return ctx ? ctx->batch.savedBytes() : 0; }
 uint32_t IndexedOutput::Pipelined() const { return ctx ? ctx->batch.pipelined() : 0; }
-bool IndexedOutput::RetireTexture(const LiveTexture& texture) {
-  if (!Healthy()) return false;
-  if (texture.lastBatch==Batches()) return Flush();
-  // Only the most recent submitted list can still reference this allocation.
-  return texture.lastBatch+1!=Batches() || ctx->batch.retire();
+uint32_t IndexedOutput::Splits() const { return ctx ? ctx->batch.splitCount() : 0; }
+uint32_t IndexedOutput::KeptImages() const { return ctx ? ctx->batch.keptCount() : 0; }
+uint32_t IndexedOutput::ReusedStates() const { return ctx ? ctx->batch.reuseCount() : 0; }
+bool IndexedOutput::RetireTexture(LiveTexture& texture) {
+  return Healthy() && ctx->batch.retireTexture(texture);
 }
 
 bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const IndexedUpload& src,
@@ -356,7 +356,7 @@ bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const Indexe
   if (program && material && material->shadow()) {
     const bool mobile=state.system[11]>.5f;
     auto& map=mobile ? ctx->moving : ctx->scenery;
-    const unsigned size=mobile ? world::mobileShadowSize : world::shadowSize;
+    constexpr unsigned size=world::shadowSize;
     if (!declaration || (!map.ready && !ctx->prepareLight(map,size))) return false;
     const auto& pixel=material->solidShadow() ? ctx->solidShadow : ctx->worldPixels[size_t(material->pass)];
     if (!ctx->batch.submit(src,{program->vertex,pixel,map.image,size,size,state.system,state.raster,&map.depth},
@@ -368,6 +368,7 @@ bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const Indexe
   if (!atlas && !solidClip && !(program && material && material->water())) return false;
   // A shadow pass writes its own attachments. On a stable main target,
   // the render-target transition barrier orders those writes before sampling.
+  if (first && ctx->current==state.target && ctx->moving.ready && !ctx->batch.finishShadows()) return false;
   if (first && ((ctx->current!=state.target && !Flush()) || !ctx->select(state.target,true))) return false;
   if (first) ctx->snapshotReady=ctx->clipStarted=false;
   if (!ctx->current) return false;

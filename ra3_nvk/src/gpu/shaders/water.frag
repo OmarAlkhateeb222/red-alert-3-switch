@@ -124,7 +124,7 @@ void main() {
             float z=1.;
             if ((int(water.z)&1)!=0) z=texelFetch(shadows,ivec2(q.xy*1023.),0).r;
 #ifdef WATER_SKY
-            if (water.z>=2.) z=min(z,texelFetch(movingShadows,ivec2(q.xy*511.),0).r);
+            if (water.z>=2.) z=min(z,texelFetch(movingShadows,ivec2(q.xy*1023.),0).r);
 #endif
             shadow=mix(.60,1.,step(q.z-.0005,z));
         }

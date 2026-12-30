@@ -35,7 +35,22 @@ class LiveBatch {
   dk::UniqueCmdBuf spareCmd;
   dk::Fence frameDone{};
   bool pending=false,triedSpare=false;
-  uint32_t overlaps=0;
+  uint32_t overlaps=0,splits=0,heldImages=0,reusedStates=0;
+  // Replacing a texture need not stall every draw that already sampled it.
+  // The two lists track exactly the same lifetime as their recording arenas.
+  struct Retained {
+    std::vector<dk::UniqueMemBlock> images;
+    unsigned bytes=0;
+    void clear() { images.clear(); bytes=0; }
+    bool keep(dk::UniqueMemBlock& image) {
+      if (images.size()>=64 || image.getSize()>8*1024*1024-bytes) return false;
+      bytes+=image.getSize();
+      images.push_back(std::move(image));
+      return true;
+    }
+  } recorded,submitted;
+  const Program *lastVS=nullptr,*lastPS=nullptr;
+  RasterOptions lastRaster{};
   unsigned used=0,draws=0;
   uint32_t submissions=0;
   bool uiOnly=true;
@@ -69,8 +84,9 @@ class LiveBatch {
   }
   bool begin(unsigned bytes) {
     if (bytes>capacity-reserved) return false;
-    if ((used+bytes>capacity || draws>=Table::count) && !flush()) return false;
+    if ((used+bytes>capacity || draws>=Table::count) && !split()) return false;
     if (!draws) {
+      recorded.clear();
       used=reserved;
       uiOnly=true;
       color=depth=nullptr;
@@ -130,15 +146,29 @@ class LiveBatch {
   uint32_t batches() const { return submissions; }
   uint64_t savedBytes() const { return savedVertexBytes; }
   uint32_t pipelined() const { return overlaps; }
+  uint32_t splitCount() const { return splits; }
+  uint32_t keptCount() const { return heldImages; }
+  uint32_t reuseCount() const { return reusedStates; }
   bool retire() {
     if (!pending) return true;
     if (queue.isInErrorState() || frameDone.wait()!=DkResult_Success) return false;
     pending=false;
+    submitted.clear();
     return true;
   }
-  // Only the CPU recording arena rotates. The next submission, texture
-  // retirement and display list reuse still wait for this frame's fence.
-  bool deferFrame() {
+  bool retireTexture(LiveTexture& tex) {
+    if (!tex.storage) return true;
+    if (tex.lastBatch==submissions) {
+      if (!draws || !recorded.keep(tex.storage)) return flush();
+    } else if (pending && tex.lastBatch+1==submissions) {
+      if (!submitted.keep(tex.storage)) return retire();
+    } else return true;
+    ++heldImages;
+    return true;
+  }
+  // Only one list may be in flight. The next submit retires its fence before
+  // the arena, mesh slices, display list or retained textures can be recycled.
+  bool deferFrame(bool display=true) {
     if (!cmd || draws || pending) return false;
     if (!triedSpare) {
       triedSpare=true;
@@ -154,8 +184,24 @@ class LiveBatch {
     std::swap(cmd,spareCmd);
     std::swap(commands,spareCommands);
     std::swap(data,spareData);
-    ++overlaps;
+    std::swap(recorded,submitted);
+    if (display) ++overlaps;
+    else {
+      queue.flush();
+      ++splits;
+    }
     return true;
+  }
+  bool split() {
+    if (!draws || uiOnly || !spareCmd) return flush();
+    if (!flush(false)) return false;
+    if (!deferFrame(false)) queue.waitIdle();
+    return !queue.isInErrorState();
+  }
+  // Start a substantial light pass early. The CPU can prepare the main
+  // camera in the other arena while the GPU draws the casters.
+  bool finishShadows() {
+    return draws<Table::count/2 || !spareCmd || split();
   }
   // A full-screen movie replaces the offscreen UI. Drop only an unfinished
   // UI list. Uploads, depth draws and scene copies must still be submitted.
@@ -174,7 +220,10 @@ class LiveBatch {
     if (!draws) return true;
     cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image);
     queue.submitCommands(cmd.finishList());
-    if (wait) queue.waitIdle();
+    if (wait) {
+      queue.waitIdle();
+      recorded.clear();
+    }
     ++submissions;
     draws=used=0;
     return !queue.isInErrorState();
@@ -317,7 +366,12 @@ class LiveBatch {
       for (size_t i=0;i<extra.size();++i) store(2+i,*extra[i]);
       tex->lastBatch=submissions;
     }
-    const auto vertexBank=put(src.vertexConstants.data(),4096);
+    DkBufExtents vertexBank{};
+    if (decl && decl->caster.source) {
+      vertexBank={data.getGpuAddr()+used,4096};
+      decl->caster.upload(static_cast<uint8_t*>(data.getCpuAddr())+used);
+      used+=4096;
+    } else vertexBank=put(src.vertexConstants.data(),4096);
     // A flush in begin() invalidates all offsets, so check the batch here.
     DkBufExtents geometry{};
     if (mesh && !triedMeshStorage) {
@@ -352,9 +406,17 @@ class LiveBatch {
     const bool packed=decl && !decl->tileGrid;
     if (packed && !vertexLayout(*decl,draw.vertices.addr,native)) return false;
     const auto primary=decl ? samplerIndex(tex) : 0u;
-    const Table table{draws,color==&dst.target && depth==dst.depth,tex!=nullptr,clear,
-                      {primary,aux1 ? samplerIndex(aux1) : primary,samplerIndex(aux2)}};
-    if (!draw.submit(cmd,dst.vertex,dst.pixel,dst.target,dst.depth,packed ? &native : nullptr,&table)) return false;
+    const bool sameTarget=color==&dst.target && depth==dst.depth;
+    const bool sameState=sameTarget && clear==TranslatedDraw::Clear::None &&
+                         lastVS==&dst.vertex && lastPS==&dst.pixel && lastRaster==dst.raster;
+    const Table table{draws,sameTarget,tex!=nullptr,clear,
+                      {primary,aux1 ? samplerIndex(aux1) : primary,samplerIndex(aux2)},sameState};
+    if (!draw.submit(cmd,dst.vertex,dst.pixel,dst.target,dst.depth,packed ? &native : nullptr,&table)) {
+      color=depth=nullptr;
+      return false;
+    }
+    if (sameState) ++reusedStates;
+    else { lastVS=&dst.vertex; lastPS=&dst.pixel; lastRaster=dst.raster; }
     color=&dst.target;
     depth=dst.depth;
     ++draws;

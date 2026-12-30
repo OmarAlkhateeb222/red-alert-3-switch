@@ -233,16 +233,12 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     }
     if (!material->effect() && !material->terrain() && !ocean) native.cache=&meshes;
     if (!ui::geometry(regs,native,read,src,material->effect() || ocean,material->translated(),
-                      material->strips(),material->beam())) return "mesh";
+                      material->strips(),material->beam(),
+                      material->shadow() ? &native.caster.source : nullptr)) return "mesh";
     if (material->terrain() || (ocean && light.reuse())) light.terrain(src.vertexConstants);
     if (material->shadow()) {
-      light.caster(src.vertexConstants);
-      if (scene!=View::FullShadows && world::mobileCaster(pixelKey_)) {
-        state->system[11]=1.f;
-        auto& r=state->raster;
-        const unsigned right=(r.x+r.width+1)/2,bottom=(r.y+r.height+1)/2;
-        r.x/=2; r.y/=2; r.width=right-r.x; r.height=bottom-r.y;
-      }
+      light.caster(native.caster);
+      if (scene!=View::FullShadows && world::mobileCaster(pixelKey_)) state->system[11]=1.f;
     }
     if ((reflect || wake) && !view.ready && !view.project(src.vertexConstants,*state,wake))
       return "water-camera";
@@ -837,6 +833,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  "video=%u changes=%u held_copies_saved=%u busy=%u mesh_hits=%u "
                  "large_hits=%u mesh_misses=%u resident_kib=%llu "
                  "moving_casters=%u moving_frames=%u hull_draws=%u "
+                 "splits=%u kept_images=%u reused_states=%u "
                  "fog=%u mirror=%u wakes=%u water_mirror=%u water_wakes=%u underwater=%u "
                  "max_us=%llu ge50=%u ge100=%u light_n=%u light_us=%llu other_n=%u other_us=%llu\n",
                  uiFrames,uiDraws,cacheHits,uiMiss,(unsigned long long)(lastTick ? now-lastTick : 0),
@@ -849,6 +846,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  movies,movieChanges,heldCopies,unsigned(pacing.busy),meshes.hits,
                  meshes.largeHits,meshes.misses,(unsigned long long)(output.SavedVertexBytes()/1024),
                  movingCasters,movingFrames,hullDraws,
+                 output.Splits(),output.KeptImages(),output.ReusedStates(),
                  fogFrames,mirrorDraws,wakeDraws,waterMirrors,waterWakes,underwater,
                  (unsigned long long)w.longest,w.over50,w.over100,w.lights,(unsigned long long)w.lightUs,
                  w.others,(unsigned long long)w.otherUs);

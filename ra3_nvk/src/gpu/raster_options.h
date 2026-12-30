@@ -3,6 +3,7 @@
 
 namespace ra3::gpu {
 struct RasterOptions {
+  bool operator==(const RasterOptions&) const=default;
   enum class Blend { Replace, Straight, Premultiplied, Additive, AlphaAdditive, Multiply };
   Blend blend=Blend::Replace;
   uint32_t writeMask=15;

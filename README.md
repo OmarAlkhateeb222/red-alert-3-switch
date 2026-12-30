@@ -1,14 +1,16 @@
 # Command & Conquer: Red Alert 3 on Nintendo Switch
 
-**Community port · Playable through Soviet mission 2 · Xbox 360 EN/ES · 720p**
+**Community port · Soviet missions 1–3 completed · Mission 4 started · Xbox 360 EN/ES · 720p**
 
 [Install](#installation) · [Build on Windows](BUILD.md) · [Known issues](#known-issues) · [Contribute](CONTRIBUTING.md) · [Credits](THIRD_PARTY.md)
 
 I finally got Red Alert 3 running on my Switch! I used GPT-6.3 Astra with extra-high reasoning to help build and debug this fork. It cost me a lot, lol. Watching the tanks roll across the tutorial map made it worth it.
 
-**I reached Vladivostok on Switch.** I finished the first two Soviet missions and started building a base on the island in mission 3. The cutscene after mission 2 played in sync in my 0.26.2 test. The tutorials are playable, the commander video appears beside the minimap, and the cages around Natasha and the War Bears are visible. I haven't finished testing mission 3 or the rest of the campaign.
+**I finished Vladivostok and started Soviet mission 4 on Switch.** In handheld mode, [0.26.8](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/d7723d5fb5951353ebdeaca7c0fcec7cb85e53ca0d0b983a389a05d6ea142cb6) averaged **26.93 FPS** over 11 minutes and 28 seconds of measured gameplay. The first minute of the resumed battle was the toughest at **19.23 FPS**. The beginning of mission 4 averaged **27.92 FPS**. I haven't finished testing the rest of the campaign.
 
-The main branch builds **0.26.8**. The renderer can reuse a texture when only its filtering or wrapping changes. It also recycles image memory after the GPU finishes with it, converts common Xbox texture layouts in larger blocks and copies eligible vertex data directly into the upload buffer. Resolution stays at 1280×720. Moving units and scenery each have a 1024×1024 shadow map. Switch performance for this build still needs measurement.
+The tutorials are playable, the commander video appears beside the minimap, and the cages around Natasha and the War Bears are visible. The cutscene after mission 2 played in sync in my 0.26.2 test.
+
+The main branch builds **0.26.8**. The renderer can reuse a texture when only its filtering or wrapping changes. It also recycles image memory after the GPU finishes with it, converts common Xbox texture layouts in larger blocks and copies eligible vertex data directly into the upload buffer. Resolution stays at 1280×720. Moving units and scenery each have a 1024×1024 shadow map.
 
 On [0.26.7](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/8205b0ebd8e96bca23d7447ef8b4f889afcf5d58a249f22b7fa672da6ca930be), moving shadows increased from 512×512 to 1024×1024 and still updated every frame with moving casters. The renderer could start a large shadow pass while the CPU prepared the main scene.
 
@@ -24,6 +26,12 @@ On [0.26.3](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/c672613f
 
 | Scene | Average FPS | Sample |
 | --- | ---: | ---: |
+| **Handheld gameplay, 0.26.8** | **26.93** | **18,540 frames across two missions** |
+| Vladivostok, resumed through completion | 26.79 | 16,140 frames |
+| Vladivostok, first 59 seconds after resuming | 19.23 | 1,140 frames |
+| Vladivostok, electrical attacks | 24.90 | 4,500 frames |
+| Vladivostok, infantry | 25.56 | 9,720 frames |
+| Soviet mission 4, opening | 27.92 | 2,400 frames |
 | Handheld gameplay, 0.26.7 | 24.83 | 10,080 gameplay frames |
 | Infantry, same run | 23.61 | 5,040 frames |
 | Electrical attacks, same run | 21.66 | 2,400 frames |
@@ -47,6 +55,8 @@ On [0.26.3](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/c672613f
 | Krasna-45, 0.26.1 | 24.27 | 15,000 gameplay frames |
 | Krasna-45, 0.26.0 | 28.55 | 4,680 gameplay frames |
 | Krasna-45, 0.25.0 | 24.90 | 11,760 gameplay frames |
+
+In 0.26.8, 137 of 309 intervals (44.3%) reached 29 FPS. Each interval covers 60 consecutive gameplay frames. The average uses total frames divided by elapsed gameplay time, excluding menus, loading and movies. Of the 18,540 frame gaps, 1,220 took at least 50 ms (6.58%). All 87 handheld samples showed 1,326 MHz CPU, 460.8 MHz GPU and 1,600 MHz memory. The run used 720p and two 1024×1024 shadow maps.
 
 In 0.26.7, 27 of 168 gameplay intervals reached 29 FPS. The last 480 frames of combat averaged 17.69 FPS. All 49 clock samples showed 1,326 MHz CPU, 460.8 MHz GPU and 1,600 MHz memory. Combat intensity varied between runs, so the averages alone cannot tell us how much a code change helped.
 

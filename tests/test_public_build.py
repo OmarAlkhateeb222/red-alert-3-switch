@@ -81,10 +81,31 @@ class PublicBuildTests(unittest.TestCase):
                         movie_simd.prepare(folder, bad, folder)
 
     def test_reconstruction_jobs_and_stores(self):
-        for job in ("82986820", "829869E8"):
+        for job in ("829865C8", "82986820", "829869E8"):
             self.assertIn(job, movie_simd.WORKERS)
             with self.assertRaisesRegex(ValueError, "store layout"):
                 movie_simd.reconstruct("{ // mflr r12\nreturn; }", job)
+
+    def test_movie_scalar_call_boundaries(self):
+        body = """{
+    REX_FUNC_PROLOGUE();
+    ctx.r3.u32 = ctx.r1.u32 + ctx.r12.u32;
+    __imp__sub_12345678(ctx, base);
+    ctx.r3.u64 += ctx.r12.u64;
+    return;
+loc_other:
+    return;
+}"""
+        code = movie_simd.scalar_locals(body)
+        before, after = code.split("__imp__sub_12345678(ctx, base);")
+        self.assertIn("local_r3.u32 = ctx.r1.u32 + local_r12.u32;", before)
+        for r in ("r3", "r12"):
+            self.assertIn(f"ctx.{r} = local_{r};", before)
+            self.assertLess(after.index(f"local_{r} = ctx.{r};"), after.index("local_r3.u64 +="))
+            self.assertEqual(after.count(f"ctx.{r} = local_{r};"), 2)
+        for bad in ("REX_CALL_FUNC(next);", "if (flag) return;", "__imp__next(ctx, base);"):
+            with self.assertRaisesRegex(ValueError, "call boundary"):
+                movie_simd.scalar_locals(body.replace("return;", bad, 1))
 
     def test_changed_worker_fails_before_rewriting(self):
         for address in movie_simd.WORKERS:

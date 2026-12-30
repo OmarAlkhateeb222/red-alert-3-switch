@@ -46,7 +46,9 @@ python tests/renderer_coverage.py "$work\owner"
 
 The coverage check follows the effect catalog to the compiled pixel programs and vertex layouts. The EN/ES build has 89 effect files, 99 vertex programs sharing 98 layouts and 126 pixel programs. A complete catalog does not guarantee that every pass renders. Add `--log PATH_TO_RA3_SCENE_LOG` to identify skipped shader pairs recorded in 0.26.0 or later. The renderer records the first example for up to 128 pairs. Some entries describe depth or offscreen passes that the Switch renderer replaces. Check the viewport, color mask and rejection reason before routing a pass to the visible scene.
 
-To compare two private ARM64 builds, install `unicorn` and `pyelftools` into your Python environment. Run `python tests/check_movie_jobs.py OLD.elf NEW.elf C:\RA3\work\sd\switch\ra3-first-boot\game\default.xex`. This compares memory and register output across 560 synthetic jobs, including misaligned buffers and unusual strides. Instruction counts are specific to those fixtures.
+To compare two private ARM64 builds, install `unicorn` and `pyelftools` into your Python environment. Run `python tests/check_movie_jobs.py OLD.elf NEW.elf C:\RA3\work\sd\switch\ra3-first-boot\game\default.xex`. This compares guest memory and registers across 768 synthetic jobs, including misaligned buffers, unusual strides, motion predictors and six-block VP6 macroblocks.
+
+The 0.26.1 and 0.26.2 local builds produced identical outputs on these jobs. The macroblock tests executed 1,401,264 ARM64 instructions on 0.26.1 and 1,200,240 on 0.26.2. These counts depend on the compiler and test inputs. Confirm playback on hardware by watching the full-screen dialogue after Krasna-45, especially after the first 15 seconds.
 
 ## Reporting a bug
 

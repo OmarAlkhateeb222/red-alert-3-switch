@@ -6,12 +6,18 @@ import re
 # Worker and exact generated body. Recheck new translations before using
 # register lifetimes or matching instructions by the original VMX comments.
 WORKERS = {
+    "82985360": "3888437d98f8762914fafe42afce899258b105ddc40407e0dc20eb3de8c7a960",
+    "82985410": "82873314ac4158ff375eb55f9231699d86fe2b491687c01147129ef9f069081c",
+    "82985530": "721d7b8ae514913a8ff360d046bc29f00b150e484233d23dc8876c9a3831f415",
+    "82986448": "132311e39f9701d67c1349a6c244cbe58514d671ccc95b9723b88b19eb8ed327",
+    "829865C8": "f8b87926b33cd3522a9515eff67fb7bfdf32904be02c52ab57670f7ac5f81f14",
     "82986820": "370fb0358ed8fa1654cccf96c049be4317a5365bac4e0b7072f41c0b87b844b6",
     "829869E8": "a2ed30e3be393efd6d624fb1a65a3bd1b0c26547f5cf4389bfc691973465e0f5",
     "82986FB8": "6f0e79032b37f9f3b9cd4bf58d2285d084ba7a678fc911d8bf59c1a4f6254944",
     "82986C28": "1d323f4f82ddc9d3427654d7fa3ab65acd689478f8c9e5c74d6e2c7dfb2d12c5",
     "82986CE0": "24fe1b7806a02993083c2aa27e3476db7465de77a08d24393354e9f742adde05",
     "82986DA8": "8106fe9e55e65caa4f2f49f08cf0ac84ab845633e5047cd2da84f2a2dcb3b2ca",
+    "829895E8": "8218a4d4784a72ddf4b970f556209b1615a6da59576bf6e2340b9912694aa805",
 }
 
 OPS = ("vsraw128", "vaddsws", "vsubsws", "vcfpsxws128", "vcfpuxws128", "vcuxwfp128",
@@ -89,7 +95,7 @@ def local_block(body, start, end, *, reconstruction=False):
 
 def reconstruct(body, address):
     """Each aligned eight-pixel row uses the same two VMX word lanes."""
-    dst, step = {"82986820": (3, 5), "829869E8": (5, 6)}[address]
+    dst, step = {"829865C8": (3, 6), "82986820": (3, 5), "829869E8": (5, 6)}[address]
     body = local_block(body, "// mflr r12", "return;", reconstruction=True)
     marker = "3 - ((ea & 0xF) >> 2)"
     parts = body.split(marker)
@@ -120,11 +126,11 @@ def interpolate(body, address):
     advance = "ctx.r11.u64 += ctx.r5.u64;" if vertical else ""
     if address == "82986C28":
         store = """
-            auto floats = [](uint16x4_t v) {
-                return vrev32q_u8(vreinterpretq_u8_f32(vcvtq_f32_u32(vmovl_u16(v))));
+            auto storeFloats = [](uint8_t* p, uint16x4_t v) {
+                vst1q_u8(p, vrev32q_u8(vreinterpretq_u8_f32(vcvtq_f32_u32(vmovl_u16(v)))));
             };
-            vst1q_u8(out, floats(vget_low_u16(row)));
-            vst1q_u8(out+16, floats(vget_high_u16(row)));
+            storeFloats(out, vget_low_u16(row));
+            storeFloats(out+16, vget_high_u16(row));
             ctx.r11.u64 += 32;"""
     else:
         store = f"""
@@ -154,6 +160,28 @@ def interpolate(body, address):
 """
     start = body.index(label)
     return body[:start] + prefix + body[start:]
+
+
+def scalar_locals(body):
+    """Keep volatile guest GPRs local between calls in the VP6 block decoder."""
+    # Guest byte loads/stores cannot alias the host CPU context. Make that
+    # separation visible to GCC without assuming anything about the relative
+    # addresses of the input, scratch space, coefficient tables and output.
+    gpr = re.compile(r"ctx\.(r(?:[3-9]|1[012]))\b")
+    registers = sorted(set(gpr.findall(body)))
+    calls = re.compile(r"^[ \t]*__imp__sub_[0-9A-F]{8}\(ctx, base\);$", re.M)
+    exits = re.compile(r"^[ \t]*return;$", re.M)
+    if (not registers or not exits.search(body) or body.count("return") != len(exits.findall(body))
+            or body.count("REX_FUNC_PROLOGUE();") != 1
+            or body.count("__imp__") != len(calls.findall(body)) or "REX_CALL" in body):
+        raise ValueError("Unexpected movie worker call boundary")
+    init = "".join(f"\n\tauto local_{r} = ctx.{r};" for r in registers)
+    save = "".join(f"\n\tctx.{r} = local_{r};" for r in registers)
+    load = "".join(f"\n\tlocal_{r} = ctx.{r};" for r in registers)
+    body = gpr.sub(r"local_\1", body)
+    body = body.replace("REX_FUNC_PROLOGUE();", "REX_FUNC_PROLOGUE();" + init)
+    body = calls.sub(lambda m: save + "\n\t" + m[0].strip() + load, body)
+    return exits.sub(save + "\n\treturn;", body)
 
 
 def prepare(gen, files, folder):
@@ -191,16 +219,22 @@ def lower(address, text):
     if sum(counts.values()) != sum(body.count("// " + op + " ") for op in OPS):
         raise ValueError("Incomplete movie instruction translation")
     body = PATTERN.sub(lambda m: neon(m, local), body)
+    if address in ("82986C28", "82986CE0", "82986DA8"):
+        body = interpolate(body, address)
+        # The horizontal loop can also exit before processing the first row.
+        body = body.replace("if (cr6.eq) return;", "if (cr6.eq) {\n\treturn;\n\t}")
+    # The two short reconstruction jobs already keep their counters live.
+    # Forcing local copies there costs extra instructions per decoded block.
+    if address not in ("82986820", "829869E8"):
+        body = scalar_locals(body)
     if address == "82986FB8":
         body = local_block(body, "if (cr6.gt) goto loc_82988660;", "// b 0x82989358")
         body = local_block(body, "loc_82988660:", "loc_82989358:")
-    elif address in ("82986820", "829869E8"):
+    elif address in ("829865C8", "82986820", "829869E8"):
         # Both alignment branches converge before the common return. Retain
         # vector temporaries across all eight rows and commit them only once.
         body = reconstruct(body, address)
-    else:
-        body = interpolate(body, address)
-    print(f"Movie job {address} NEON operations", dict(counts), flush=True)
+    print(f"Movie job {address}", dict(counts) if counts else "scalar", flush=True)
     # Keep the same strict floating point options and the rest of each unit
     # at its normal optimization level.
     return ("#include <arm_neon.h>\n" + head + '#pragma GCC push_options\n#pragma GCC optimize ("O3")\n'

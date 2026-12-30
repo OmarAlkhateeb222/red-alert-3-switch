@@ -1,6 +1,6 @@
 # Command & Conquer: Red Alert 3 on Nintendo Switch
 
-**Community port · 0.26.1 ? Playable through Soviet mission 2 · Xbox 360 EN/ES · 720p**
+**Community port · Playable through Soviet mission 2 · Xbox 360 EN/ES · 720p**
 
 [Install](#installation) · [Build on Windows](BUILD.md) · [Known issues](#known-issues) · [Contribute](CONTRIBUTING.md) · [Credits](THIRD_PARTY.md)
 
@@ -8,7 +8,9 @@ I finally got Red Alert 3 running on my Switch! I used GPT-6.3 Astra with extra-
 
 **Playable on Switch through Krasna-45.** I finished the first two Soviet missions and reached the cutscene after mission 2. The tutorials are playable, and the commander video appears beside the minimap. In 0.26.1 the main menu responds smoothly again and the cage walls around Natasha and the War Bears are visible. The rest of the campaign still needs testing.
 
-**Switch performance at 1280?720**
+For the version I played, use the [0.26.1 source release](https://github.com/OmarAlkhateeb222/red-alert-3-switch/releases/tag/v0.26.1). The main branch builds **0.26.2** for testing cutscene sync. It reduces CPU work in the VP6 video decoder while leaving audio speed and gameplay timing unchanged. Lip sync after mission 2 still needs confirmation on Switch.
+
+**Switch performance at 1280×720**
 
 | Scene | Average FPS | Sample |
 | --- | ---: | ---: |
@@ -65,7 +67,7 @@ Use the **packaged** `game/default.xex` from the local build. Replacing it with 
 
 ## Known issues
 
-- **Movie sync** ? In the full-screen cutscene after Krasna-45, speech gets ahead of lip movement. Earlier movies can play in sync.
+- **Movie sync** — In the full-screen cutscene after Krasna-45, speech gets ahead of lip movement on 0.26.1. Earlier movies can play in sync.
 - Frame rate sometimes drops during fights.
 - In an earlier build Natasha sometimes stayed in the enclosure while other allied units moved. The cage fix affects rendering only. Reports should mention whether the gate opened and which units were still inside.
 - The briefing map, weapon effects and formation previews need checking on hardware. Some effects still depend on offscreen passes the renderer skips.

@@ -100,6 +100,37 @@ def fixtures():
         for count in (1,6,32):
             yield "82986FB8", (state,0,0,i%6), data, count
 
+        # Exercise all six calls in a macroblock. The two chroma planes
+        # have half the pitch of luma and their own prediction history.
+        column = i % 6
+        for field, value in {264:0x56000,268:0x56100,272:0x56200,440:STRIDE,
+                             444:STRIDE//2,508:4096,512:5120}.items():
+            struct.pack_into(">I", data, state+field, value)
+        for count in (1,6,32):
+            yield "829895E8", (state,1,column), data, count
+
+        # Inline run-length path, independent of the stubbed entropy helper.
+        # Cover both sides of the DC-only and sparse-transform thresholds.
+        for field, value in {11132:1,18304:7,18308:7,18312:7,18316:7}.items():
+            struct.pack_into(">I", data, state+field, value)
+        for n in (0,1,2,10,11,64):
+            data[state+712] = n
+            yield "829895E8", (state,1,column), data, 0
+
+        # Neighbour predictors and range decoder with a one-bit refill.
+        for field, value in {528:8,944:0x66000,952:0x67000}.items():
+            struct.pack_into(">I", data, state+field, value)
+        data[0x66000:0x66100] = bytes(k%10 for k in range(256))
+        for k in range(12):
+            struct.pack_into(">I", data, state+840+4*k, k)
+        for mode in (1,2):
+            yield "82986448", (state,1,column,mode,0x68000), data, 0
+        for field, value in {356:254,360:column*0x2468acdf,364:1,372:0x65000}.items():
+            struct.pack_into(">I", data, state+field, value)
+        data[state+18490:state+18600] = bytes([128])*110
+        yield "82985530", (state,column,column%3), data, 0
+        yield "82985410", (state,), data, 0
+
 
 def check(before, after, game):
     # Read only the original vector masks and lookup tables in the existing
@@ -113,6 +144,7 @@ def check(before, after, game):
             tables[addr] = stream.read(65536)
     baseline, candidate = Runner(before,tables), Runner(after,tables)
     counts = Counter()
+    macroblocks = Counter()
     for name, regs, memory, count in fixtures():
         reference = baseline.run(name,regs,bytes(memory),count)
         result = candidate.run(name,regs,bytes(memory),count)
@@ -123,9 +155,13 @@ def check(before, after, game):
         counts[name,count] += 1
         counts["old"] += baseline.count
         counts["new"] += candidate.count
+        if name == "829895E8":
+            macroblocks["old"] += baseline.count
+            macroblocks["new"] += candidate.count
     old, new = counts.pop("old"), counts.pop("new")
     print(f"PASS: {sum(counts.values())} ARM64 jobs, identical guest state and memory.")
     print(f"Executed guest-worker ARM64 instructions in these fixtures: {old} -> {new}.")
+    print(f"Six-block jobs alone: {macroblocks['old']} -> {macroblocks['new']}.")
 
 
 if __name__ == "__main__":

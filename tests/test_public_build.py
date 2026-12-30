@@ -10,9 +10,21 @@ sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 import build
 import check_public
 import movie_simd
+import scene_perf
 
 
 class PublicBuildTests(unittest.TestCase):
+    def test_session_report_counts(self):
+        def report(n):
+            return [f"[RA3 layers] frames={n} interval_ms=2000 grid_hits={n*8} insets={n} inset_miss=2 gamma={n*2}",
+                    f"[RA3 scene] frames={n} models={n} batches={n} shadow={n}",
+                    f"[RA3 perf] lights={n} infantry=0"]
+        rows=list(scene_perf.intervals(report(60)+report(120)+report(180)[:2]))
+        self.assertEqual(len(rows),1)
+        mode,ms,sample=rows[0]
+        self.assertEqual((mode,ms),(0,2000))
+        self.assertEqual([sample[k] for k in ("grid_hits","insets","inset_miss","gamma")],[480,60,0,120])
+
     def test_shuffled_units(self):
         with TemporaryDirectory() as temp:
             folder = Path(temp)

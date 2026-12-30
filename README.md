@@ -1,12 +1,14 @@
 # Command & Conquer: Red Alert 3 on Nintendo Switch
 
-**Community port · 0.23.0 · Xbox 360 EN/ES · 720p**
+**Community port · 0.24.0 test build · Xbox 360 EN/ES · 720p**
 
 [Install](#installation) · [Build on Windows](BUILD.md) · [Known issues](#known-issues) · [Contribute](CONTRIBUTING.md) · [Credits](THIRD_PARTY.md)
 
 I finally got Red Alert 3 running on my Switch! I used GPT-6.3 Astra with extra-high reasoning to help build and debug this fork. It cost me a lot, lol. Watching the tanks roll across the tutorial map made it worth it.
 
-On my Switch, gameplay typically runs at **about 25–30 FPS** at 1280×720. Battles can drop below that range. Results vary by map and mission.
+On my Switch, [0.23.0](https://github.com/OmarAlkhateeb222/red-alert-3-switch/releases/tag/v0.23.0) typically ran at **about 25–30 FPS** at 1280×720. Battles could drop below that range. Results vary by map and mission.
+
+The **0.24.0 test build** reuses unchanged terrain, cuts GPU waits between passes and adds support for small video overlays, tinted lines and glyph transparency. The desktop checks cover these drawing paths. Switch performance and the appearance of campaign dialogue still need an on-device check.
 
 This project builds on [Fishnoop/ra3-nx](https://github.com/Fishnoop/ra3-nx). It translates Xbox 360 PowerPC code to ARM64 ahead of time using ReXGlue and renders with deko3D. This fork adds its own renderer, settings overlay, Windows build tools and tests. Its version numbers are independent of upstream.
 
@@ -62,6 +64,6 @@ Use the **packaged** `game/default.xex` from the local build. Replacing it with 
 
 ## For developers
 
-Start with the [Windows build and input checks](BUILD.md) and [source map and tests](CONTRIBUTING.md). The [upstream changelog](CHANGELOG.md) and German build notes describe the original project. Use this fork's build guide for 0.23.0.
+Start with the [Windows build and input checks](BUILD.md) and [source map and tests](CONTRIBUTING.md). The [upstream changelog](CHANGELOG.md) and German build notes describe the original project.
 
 Unofficial fan project. Command & Conquer and Red Alert are trademarks of Electronic Arts. This project is independent of EA, Microsoft and Nintendo. See [third-party sources and license notices](THIRD_PARTY.md).

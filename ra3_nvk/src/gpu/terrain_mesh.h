@@ -84,4 +84,42 @@ inline bool expand(std::vector<uint32_t>& words,std::span<const uint16_t> indice
   words.swap(packed);
   return true;
 }
+
+// Camera and lighting constants change independently of the tile tables.
+// Cache only the expanded attributes. Match the entire table and topology,
+// including the compacted base, before bypassing validation and expansion.
+class Cache {
+  struct Entry {
+    std::vector<uint32_t> table,vertices;
+    std::vector<uint16_t> faces;
+    uint64_t used=0;
+    uint32_t origin=0;
+  };
+  std::array<Entry,96> entries{};
+  uint64_t clock=0;
+ public:
+  unsigned hits=0;
+  std::span<const uint32_t> get(std::span<const uint32_t> table,std::span<const uint16_t> faces) {
+    if (table.size()!=tableWords || faces.empty() || faces.size()>cells*6) return {};
+    Entry* next=&entries.front();
+    for (auto& e:entries) {
+      if (e.used && e.origin==table[cellWords] && e.faces.size()==faces.size() &&
+          !std::memcmp(e.table.data(),table.data(),table.size_bytes()) &&
+          !std::memcmp(e.faces.data(),faces.data(),faces.size_bytes())) {
+        e.used=++clock;
+        ++hits;
+        return e.vertices;
+      }
+      if (e.used<next->used) next=&e;
+    }
+    std::vector<uint32_t> vertices(table.begin(),table.end());
+    if (!expand(vertices,faces)) return {};
+    next->table.assign(table.begin(),table.end());
+    next->faces.assign(faces.begin(),faces.end());
+    next->vertices=std::move(vertices);
+    next->origin=table[cellWords];
+    next->used=++clock;
+    return next->vertices;
+  }
+};
 }  // namespace ra3::gpu::terrain

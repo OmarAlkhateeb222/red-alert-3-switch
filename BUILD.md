@@ -1,4 +1,4 @@
-# Building 0.23.0 on Windows
+# Building the 0.24.0 test version on Windows
 
 The supported path for this fork is [build.py](build.py). Run it from the repository root in **PowerShell**. It builds a private NRO and matching data folder. Nothing is uploaded or written to your Switch.
 
@@ -82,4 +82,4 @@ A successful build prints the package path and writes a private manifest at `$wo
 - **Interrupted build** · Rerun the failed command. If staging completed, omit `--game`. If a cached input is incomplete or belongs to another release, use a new work directory. The builder preserves existing game directories.
 - **Compiler error** · Look for the first error and see the logs in `out/runtime-obj`, `$work\host` or `$work\arm64`. See [Contributing](CONTRIBUTING.md) for tests and privacy guidance.
 
-The older Linux scripts, Mesa patches and upstream notes are retained for reference. The supported 0.23.0 build uses deko3D directly.
+The older Linux scripts, Mesa patches and upstream notes are retained for reference. The Windows build uses deko3D directly.

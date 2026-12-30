@@ -28,10 +28,11 @@ class IndexedOutput {
   };
   const WorldProgram* LookupWorld(const GenericVertex& vs);
   void EndShadowFrame();
-  bool Upload(LiveTexture& texture,std::span<const uint32_t> data);
+  bool Upload(LiveTexture& texture,std::span<const uint32_t> data,bool moviePlane=false);
   bool DrawLayer(uint32_t id,const frame::State& state,const IndexedUpload& src,
                  LiveTexture* atlas,LiveTexture* mask,bool first,const WorldProgram* program,
-                 const world::Declaration* declaration,const world::Material* material,LiveTexture* sky=nullptr);
+                 const world::Declaration* declaration,const world::Material* material,LiveTexture* sky,
+                 std::span<const uint32_t> grid,uint64_t pixelKey);
   bool Flush();
   void SampleLayer(const char* layer,uint32_t frame);
   uint32_t Batches() const;

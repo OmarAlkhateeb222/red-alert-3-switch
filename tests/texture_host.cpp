@@ -38,6 +38,7 @@ int main(int argc, char** argv) {
   require(argc==3 || (argc==4 && (std::string(argv[3])=="--link" || std::string(argv[3])=="--detail" ||
                                   std::string(argv[3])=="--ocean124" || std::string(argv[3])=="--ocean33" ||
                                   std::string(argv[3])=="--tracks" ||
+                                  std::string(argv[3])=="--inset" || std::string(argv[3])=="--tint" ||
                                   std::string(argv[3])=="--native" || std::string(argv[3])=="--effect" ||
                                   std::string(argv[3])=="--caster" || std::string(argv[3])=="--solid" ||
                                   std::string(argv[3])=="--infantry" || std::string(argv[3])=="--team")),
@@ -159,6 +160,63 @@ int main(int argc, char** argv) {
               got[i][3]==corner%251,"Wrong terrain table lookup");
     }
     std::puts("PASS: 1024 terrain IDs, signed cell pairs, shared corner lookup and unsigned normals.");
+  } else if (std::string(argv[3])=="--inset" || std::string(argv[3])=="--tint") {
+    const bool movie=std::string(argv[3])=="--inset";
+    float bank[1024]{},view[64]={1,1,1};
+    int swizzle[128]={0,1,0,1, 0,1,4,4, 0,1,2,3};
+    if (movie) {
+      bank[127*4]=1; bank[127*4+1]=-1; bank[127*4+2]=2;
+      // Select a different plane for each channel so swapped samplers fail.
+      bank[253*4+2]=bank[252*4+1]=bank[254*4]=1;
+    } else {
+      swizzle[2]=2; swizzle[3]=3;
+      bank[124*4]=2; bank[124*4+3]=-1;
+      bank[125*4+1]=-2; bank[125*4+3]=1; bank[127*4+3]=1;
+      bank[255*4]=2;
+    }
+    bind(0,GL_UNIFORM_BUFFER,bank,sizeof(bank));
+    bind(1,GL_UNIFORM_BUFFER,view,sizeof(view));
+    bind(2,GL_UNIFORM_BUFFER,swizzle,sizeof(swizzle));
+    for (int i=0;i<3;++i) glBindBufferBase(GL_UNIFORM_BUFFER,i,buffers[i]);
+    const float strip[4][12]={
+      {0,0,0,1, 0,1,0,0, .5f,1,.25f,.75f}, {1,0,0,1, 1,1,0,0, .5f,1,.25f,.75f},
+      {0,1,0,1, 0,0,0,0, .5f,1,.25f,.75f}, {1,1,0,1, 1,0,0,0, .5f,1,.25f,.75f}};
+    bind(3,GL_ARRAY_BUFFER,strip,sizeof(strip));
+    for (int i=0;i<3;++i) {
+      glEnableVertexAttribArray(i);
+      glVertexAttribPointer(i,4,GL_FLOAT,GL_FALSE,sizeof(strip[0]),reinterpret_cast<void*>(uintptr_t(i*16)));
+    }
+    GLuint images[4];
+    glGenTextures(4,images);
+    glBindTexture(GL_TEXTURE_2D,images[3]);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,8,8,0,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
+    glGenFramebuffers(1,&fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER,fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,images[3],0);
+    require(glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE,"HUD test target");
+    const unsigned char samples[][8]={{64,64,64,64,192,192,192,192},{128,128,128,128},{96,96,96,96},{128,64,192,128}};
+    for (int i=0;i<(movie ? 3 : 1);++i) {
+      glActiveTexture(GL_TEXTURE0+i);
+      glBindTexture(GL_TEXTURE_2D,images[i]);
+      if (movie) glTexImage2D(GL_TEXTURE_2D,0,GL_R8,4,i ? 1 : 2,0,GL_RED,GL_UNSIGNED_BYTE,samples[i]);
+      else glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,samples[3]);
+      glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    }
+    glClearColor(0,0,0,1); glClear(GL_COLOR_BUFFER_BIT);
+    glViewport(2,2,4,4);
+    glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+    unsigned char pixels[8][8][4]{};
+    glReadPixels(0,0,8,8,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+    require(glGetError()==GL_NO_ERROR,"HUD readback");
+    for (int y=0;y<8;++y) for (int x=0;x<8;++x) {
+      const bool inside=x>=2 && x<6 && y>=2 && y<6;
+      const int expected[]={movie ? (y<4 ? 32 : 96) : 32,movie ? 128 : 16,movie ? 24 : 36,movie ? 191 : 96};
+      for (int i=0;i<4;++i)
+        require(std::abs(int(pixels[y][x][i])-(inside ? expected[i] : (i==3 ? 255 : 0)))<=1,"HUD pixel mismatch");
+    }
+    std::puts(movie ? "PASS: video geometry, UV orientation, three samplers, tint and HUD bounds."
+                    : "PASS: gamma-corrected UI color, tint, alpha and HUD bounds.");
   } else if (std::string(argv[3])=="--ocean124" || std::string(argv[3])=="--ocean33" ||
              std::string(argv[3])=="--tracks") {
     const bool tracks=std::string(argv[3])=="--tracks";

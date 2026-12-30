@@ -97,11 +97,13 @@ class LiveBatch {
     return bool(cmd);
   }
   uint32_t batches() const { return submissions; }
-  bool flush() {
+  // When presenting, the caller appends the display pass on the same queue
+  // and waits before any command, descriptor or upload storage is reused.
+  bool flush(bool wait=true) {
     if (!draws) return true;
     cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image);
     queue.submitCommands(cmd.finishList());
-    queue.waitIdle();
+    if (wait) queue.waitIdle();
     ++submissions;
     draws=used=0;
     return !queue.isInErrorState();
@@ -121,7 +123,7 @@ class LiveBatch {
     return true;
   }
 
-  bool upload(LiveTexture& tex,std::span<const uint32_t> pixels) {
+  bool upload(LiveTexture& tex,std::span<const uint32_t> pixels,bool moviePlane=false) {
     using F=screen::Format;
     const auto& tf=tex.source.descriptor;
     const unsigned w=tf.size_2d.width+1,h=tf.size_2d.height+1;
@@ -130,7 +132,11 @@ class LiveBatch {
     DkImageFormat format=DkImageFormat_RGBA8_Unorm;
     unsigned expected=w*h*4;
     const bool cube=tf.dimension==screen::xe::DataDimension::kCube;
-    if (cube) {
+    if (moviePlane) {
+      if (cube || tf.format!=F::k_8) return false;
+      format=DkImageFormat_R8_Unorm;
+      expected=w*h;
+    } else if (cube) {
       if (tf.format!=F::k_16_16_16_16_FLOAT || w!=128 || h!=128) return false;
       format=DkImageFormat_RGBA16_Float;
       expected=w*h*8*6;
@@ -139,12 +145,15 @@ class LiveBatch {
              tf.format==F::k_DXT2_3 ? DkImageFormat_RGBA_BC2 : DkImageFormat_RGBA_BC3;
       expected=((w+3)/4)*((h+3)/4)*(tf.format==F::k_DXT1 ? 8 : 16);
     }
-    if (expected!=imageBytes || tex.storage) return false;
+    if (expected!=imageBytes || (tex.storage && !moviePlane)) return false;
     dk::ImageLayout layout;
     dk::ImageLayoutMaker(device).setType(cube ? DkImageType_Cubemap : DkImageType_2D)
         .setDimensions(w,h).setFormat(format).initialize(layout);
     const auto size=(layout.getSize()+DK_MEMBLOCK_ALIGNMENT-1)&~(DK_MEMBLOCK_ALIGNMENT-1);
-    tex.storage=dk::MemBlockMaker(device,size).setFlags(DkMemBlockFlags_Image|DkMemBlockFlags_GpuCached).create();
+    if (!tex.storage)
+      tex.storage=dk::MemBlockMaker(device,size).setFlags(DkMemBlockFlags_Image|DkMemBlockFlags_GpuCached).create();
+    else if (tex.storage.getSize()!=size) return false;
+    else if (tex.lastBatch==submissions) cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image);
     if (!tex.storage) return false;
     dk::Image image;
     image.initialize(layout,tex.storage,0);
@@ -152,7 +161,7 @@ class LiveBatch {
     cmd.copyBufferToImage({payload.addr,0,0},dk::ImageView(image),{0,0,0,w,h,cube ? 6u : 1u});
     cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image);
     dk::ImageView view(image);
-    if (!cube && format!=DkImageFormat_RGBA8_Unorm && (tf.swizzle>>9)==5)
+    if (!moviePlane && !cube && format!=DkImageFormat_RGBA8_Unorm && (tf.swizzle>>9)==5)
       view.setSwizzle(DkImageSwizzle_Red,DkImageSwizzle_Green,DkImageSwizzle_Blue,DkImageSwizzle_One);
     tex.descriptor.initialize(view);
     color=depth=nullptr;
@@ -164,14 +173,16 @@ class LiveBatch {
   bool submit(const IndexedUpload& src,const DrawSurface& dst,LiveTexture* tex,
               const world::Declaration* decl,TranslatedDraw::Clear clear,
               const dk::ImageDescriptor* second=nullptr,
-              std::span<const dk::ImageDescriptor* const> coast={}) {
-    if (!coast.empty() && (!second || (coast.size()!=3 && coast.size()!=4))) return false;
-    if (!src.fetch || src.vertices.empty() || src.indices.empty() ||
-        src.vertices.size()>2*1024*1024 || src.indices.size()>65535 ||
+              std::span<const dk::ImageDescriptor* const> extra={},
+              std::span<const uint32_t> grid={},bool pixelBank=false) {
+    if (!extra.empty() && (!second || (extra.size()!=1 && extra.size()!=3 && extra.size()!=4))) return false;
+    const auto vertices=grid.empty() ? std::span<const uint32_t>(src.vertices) : grid;
+    if (!src.fetch || vertices.empty() || src.indices.empty() ||
+        vertices.size()>2*1024*1024 || src.indices.size()>65535 ||
         !dst.vertex.shader.isValid() || !dst.pixel.shader.isValid() ||
         (!tex && second) || (tex && !tex->storage)) return false;
-    const unsigned vb=src.vertices.size()*4, ib=src.indices.size()*2;
-    if (!begin(align(vb)+align(ib)+4096+768+(decl ? 0 : 4096))) return false;
+    const unsigned vb=vertices.size_bytes(), ib=src.indices.size()*2;
+    if (!begin(align(vb)+align(ib)+4096+768+(pixelBank ? 4096 : 0))) return false;
     const auto imageSet=data.getGpuAddr(),samplerSet=imageSet+samplerOffset;
     if (tex) {
       const auto& tf=tex->source.descriptor;
@@ -186,17 +197,17 @@ class LiveBatch {
       };
       store(0,tex->descriptor);
       if (second) store(1,*second);
-      for (size_t i=0;i<coast.size();++i) store(2+i,*coast[i]);
+      for (size_t i=0;i<extra.size();++i) store(2+i,*extra[i]);
       std::memcpy(base+samplerOffset+draws*sizeof(sampler),&sampler,sizeof(sampler));
       tex->lastBatch=submissions;
     }
     const auto vertexBank=put(src.vertexConstants.data(),4096);
     TranslatedDraw draw{
-      put(src.vertices.data(),vb),put(src.indices.data(),ib),
-      {decl ? vertexBank : put(src.pixelConstants.data(),4096),put(dst.system.data(),256)},
+      put(vertices.data(),vb),put(src.indices.data(),ib),
+      {pixelBank ? put(src.pixelConstants.data(),4096) : vertexBank,put(dst.system.data(),256)},
       imageSet,samplerSet,
       dst.width,dst.height,vertexBank,put(src.fetch->data(),512),dst.raster,second!=nullptr,
-      coast.empty() ? 0u : unsigned(2+coast.size())};
+      extra.empty() ? 0u : unsigned(2+extra.size())};
     NativeVertices native{};
     const bool packed=decl && !decl->tileGrid;
     if (packed && !vertexLayout(*decl,draw.vertices.addr,native)) return false;

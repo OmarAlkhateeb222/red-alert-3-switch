@@ -16,7 +16,7 @@ struct NativeVertices {
 struct TranslatedDraw {
   enum class Clear { None,Color,Depth,ColorDepth,Light };
   struct Table {
-    static constexpr unsigned count=256;
+    static constexpr unsigned count=512;
     static constexpr unsigned images=6;
     unsigned slot;
     bool sameTarget,textured;
@@ -30,7 +30,7 @@ struct TranslatedDraw {
   DkBufExtents fetch{};
   RasterOptions raster{};
   bool secondTexture=false;
-  unsigned coastTextures=0;
+  unsigned textureCount=0;
 
   bool submit(dk::CmdBuf cmd, const Program& vs, const Program& ps, const dk::Image& target,
               const dk::Image* depth=nullptr,const NativeVertices* native=nullptr,
@@ -57,7 +57,8 @@ struct TranslatedDraw {
     if (!depth && clear!=Clear::None && clear!=Clear::Color) return false;
     if (!table || !table->sameTarget) {
       dk::ImageView view(target);
-      cmd.barrier(DkBarrier_Fragments, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+      cmd.barrier(clear==Clear::ColorDepth ? DkBarrier_Full : DkBarrier_Fragments,
+                  DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
       if (depth) {
         dk::ImageView z(*depth);
         cmd.bindRenderTargets({&view},&z);
@@ -111,8 +112,9 @@ struct TranslatedDraw {
     if (table && table->textured) {
       const auto i=table->slot;
       const auto handle=[&](unsigned n){return dkMakeTextureHandle(Table::images*i+n,i);};
-      if (coastTextures==6) cmd.bindTextures(DkStage_Fragment,0,{handle(0),handle(1),handle(2),handle(3),handle(4),handle(5)});
-      else if (coastTextures==5) cmd.bindTextures(DkStage_Fragment,0,{handle(0),handle(1),handle(2),handle(3),handle(4)});
+      if (textureCount==6) cmd.bindTextures(DkStage_Fragment,0,{handle(0),handle(1),handle(2),handle(3),handle(4),handle(5)});
+      else if (textureCount==5) cmd.bindTextures(DkStage_Fragment,0,{handle(0),handle(1),handle(2),handle(3),handle(4)});
+      else if (textureCount==3) cmd.bindTextures(DkStage_Fragment,0,{handle(0),handle(1),handle(2)});
       else if (secondTexture) cmd.bindTextures(DkStage_Fragment,0,{handle(0),handle(1)});
       else cmd.bindTextures(DkStage_Fragment,0,{handle(0)});
     } else if (!table && textureSet) {

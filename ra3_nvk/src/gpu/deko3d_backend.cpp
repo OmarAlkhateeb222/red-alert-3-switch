@@ -48,6 +48,23 @@ static void saveIntro(const screen::IntroTiming& intro) {
   }
 }
 
+static void saveReports(world::Reports& reports) {
+  const char* dir=RexSwitchLogDir();
+  if (dir && *dir && !reports.pending.empty()) {
+    const auto path=std::string(dir)+"ra3-scene.log";
+    if (auto* f=std::fopen(path.c_str(),reports.fresh ? "wb" : "ab")) {
+      const auto written=std::fwrite(reports.pending.data(),1,reports.pending.size(),f);
+      if (!std::fclose(f) && written==reports.pending.size()) {
+        reports.saved();
+        return;
+      }
+    }
+  }
+  // Don't accumulate unbounded output or repeatedly retry a full SD card.
+  reports.pending.clear();
+  reports.count=world::Reports::limit;
+}
+
 DekoIndexedProcessor::DekoIndexedProcessor(rex::graphics::GraphicsSystem* system,
                                            rex::system::KernelState* kernel,IndexedShaders&& shaders,
                                            std::vector<ProgramPair>&& names)
@@ -61,6 +78,9 @@ bool DekoIndexedProcessor::SetupContext() {
   reportedDraw=reportedPresent=false;
   swaps=images=movies=seenCount=0;
   intro={};
+  reports={};
+  viewChanged=false;
+  insetDraws=insetMisses=gammaDraws=0;
   video.reset();
   repeats=padding=0;
   masked=details=0;
@@ -102,6 +122,7 @@ bool DekoIndexedProcessor::SetupContext() {
 void DekoIndexedProcessor::ShutdownContext() {
   if (!opened) return;
   opened=false;
+  if (!reports.pending.empty()) saveReports(reports);
   pending.reset();
   active_vertex_shader_=nullptr;
   active_pixel_shader_=nullptr;
@@ -110,6 +131,8 @@ void DekoIndexedProcessor::ShutdownContext() {
   scratch={};
   output.Flush();
   for (auto& atlas:atlases) atlas={};
+  for (auto& plane:insetTextures) plane={};
+  grids={};
   stream.close();
   output.Close();
 }
@@ -120,6 +143,8 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   const IndexedOutput::WorldProgram* program=nullptr;
   world::Declaration native;
   std::optional<frame::State> state;
+  std::span<const uint32_t> grid;
+  const bool movie=pixelKey_==screen::videoPixel;
   uint32_t id=0;
   // LiveBatch copies the input before returning. Retain vector capacity.
   auto& src=scratch;
@@ -183,7 +208,8 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     }
     if (native.tileGrid) {
       if (traceLayers && (worldFrames==320 || worldFrames==1500)) traceGrid(gridTrace,src,*state);
-      if (!terrain::expand(src.vertices,src.indices)) {
+      grid=grids.get(src.vertices,src.indices);
+      if (grid.empty() && !terrain::expand(src.vertices,src.indices)) {
         if (!rejectedGrids++) std::fprintf(stderr,"[RA3 grid] invalid topology first=%u indices=%u first six=%u,%u,%u,%u,%u,%u\n",
             src.vertices.back(),unsigned(src.indices.size()),src.indices[0],src.indices[1],src.indices[2],
             src.indices.size()>=6 ? src.indices[3] : 0u,src.indices.size()>=6 ? src.indices[4] : 0u,
@@ -195,6 +221,20 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     if (material->cutout && !state->system[8]) {
       state->system[8]=1.f; state->system[9]=6.f; state->system[10]=.45f;
     }
+  } else if (movie || pixelKey_==ui::gammaPixel) {
+    const auto vs=GenericVertex::parse(vertexWords_);
+    if (!vs || (vs->key!=ui::render2D && !(movie && vs->key==ui::movieVertex))) return "hud-pair";
+    program=output.LookupWorld(*vs);
+    if (!program || program->count!=3) return "hud-program";
+    const auto decl=VertexDeclaration::bind(vertexWords_,*vs,std::span(program->map).first(6),0);
+    if (!decl) return "hud-layout";
+    if (movie) for (const auto& a:decl->inputs) if (a.slot/3<3) return "hud-input";
+    state=ui::state(regs);
+    if (!state) return "hud-viewport";
+    const bool strip=movie && regs.Get<screen::reg::VGT_DRAW_INITIATOR>().prim_type==
+                               screen::xe::PrimitiveType::kTriangleStrip;
+    state->raster.strip=strip;
+    if (!ui::geometry(regs,*decl,read,src,movie,true,strip)) return "hud-vertices";
   } else {
     auto layout=shaders_.match(active_vertex_shader(),active_pixel_shader());
     if (!layout || !layout->id || layout->id>programs.size() || !layout->declaration ||
@@ -202,7 +242,8 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     id=layout->id;
     state=ui::state(regs);
     if (!state) return "viewport";
-    if (!ui::geometry(regs,*layout->declaration,read,src)) return "vertices";
+    // The texture times diffuse program never reads fragment constants.
+    if (!ui::geometry(regs,*layout->declaration,read,src,false,pixelKey_!=screen::bootPixel)) return "vertices";
   }
   // Some UI draws write only to stencil. A mask rectangle must never
   // become a visible quad. Allow for streams that omit the mask entirely.
@@ -260,7 +301,25 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   };
   LiveTexture *slot=nullptr,*mask=nullptr,*sky=nullptr;
   const auto beforeUploads=uploads;
-  if (!material || !material->solidShadow()) {
+  if (movie) {
+    if (!inset.capture(regs,read)) return "hud-planes";
+    for (unsigned i=0;i<3;++i) {
+      auto& plane=insetTextures[i];
+      auto tf=regs.GetTextureFetch(i);
+      tf.format=screen::Format::k_8;
+      tf.size_2d.height=(i ? 144u : 288u)-1;
+      if (plane.storage && plane.source.descriptor.dword_2!=tf.dword_2) {
+        if (plane.lastBatch==output.Batches() && !output.Flush()) return "hud-flush";
+        plane.storage={};
+      }
+      plane.source.descriptor=tf;
+      if (!output.Upload(plane,inset.planes[i],true)) return "hud-upload";
+    }
+    slot=&insetTextures[0];
+    mask=&insetTextures[1];
+    sky=&insetTextures[2];
+    uploads+=3;
+  } else if (!material || !material->solidShadow()) {
     slot=acquire(material ? material->texture : 0,nullptr);
     if (!slot && !(material && material->water())) return "atlas";
   }
@@ -301,8 +360,8 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     output.SampleLayer("before-ui",worldFrames);
     sampled=true;
   }
-  if (!output.DrawLayer(id,*state,src,slot,mask,!haveUi,program,program ? &native : nullptr,
-                       material ? &*material : nullptr,sky)) {
+  if (!output.DrawLayer(id,*state,src,slot,mask,!haveUi,program,material ? &native : nullptr,
+                       material ? &*material : nullptr,sky,grid,pixelKey_)) {
     output.Flush();
     return "submit";
   }
@@ -319,6 +378,8 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   if (soldier) { ++infantry; haveInfantry=true; }
   if (recolor && (soldier || mask)) ++colored;
   haveUi=true;
+  if (movie) { ++insetDraws; return "inset"; }
+  if (pixelKey_==ui::gammaPixel) ++gammaDraws;
   if (!material) return "ui";
   if (material->pass==world::Pass::Tracks) { ++trackDraws; return "tracks"; }
   if (material->water()) {
@@ -351,8 +412,10 @@ bool DekoIndexedProcessor::CaptureScreen(rex::graphics::xenos::PrimitiveType pri
   }
   const auto material=world::material(pixelKey_,vsKey);
   const bool strips=material && material->strips();
-  const bool extended=strips || pixelKey_==world::spritePixel;
-  const bool triangles=ui::candidate(regs,primitive,count,indexed,explicitMode,extended,strips);
+  const bool smallMovie=pixelKey_==screen::videoPixel &&
+                        regs.GetTextureFetch(0).size_2d.width+1u!=screen::width;
+  const bool extended=strips || pixelKey_==world::spritePixel || smallMovie;
+  const bool triangles=ui::candidate(regs,primitive,count,indexed,explicitMode,extended,strips || smallMovie);
   if (!full && !triangles && !strips) return false;
   bool captured=false;
   const char* result="other";
@@ -373,6 +436,16 @@ bool DekoIndexedProcessor::CaptureScreen(rex::graphics::xenos::PrimitiveType pri
     result=DrawLayer(material);
     captured=uiDraws!=before || !std::strcmp(result,"hidden") || !std::strcmp(result,"masked");
     if (!captured) ++uiMiss;
+    if (smallMovie && !captured) ++insetMisses;
+    if (smallMovie && (captured ? insetDraws==1 : insetMisses<=3)) {
+      std::fprintf(stderr,"[RA3 inset] result=%s vs=%016llx count=%u win=%08x\n",result,
+                   (unsigned long long)vertexKey_,unsigned(count),regs.Get<screen::reg::PA_SC_WINDOW_SCISSOR_BR>().value);
+      for (unsigned i=0;i<3;++i) {
+        const auto t=regs.GetTextureFetch(i);
+        std::fprintf(stderr,"[RA3 inset] t%u %ux%u pitch=%u fmt=%u\n",i,t.size_2d.width+1u,
+                     t.size_2d.height+1u,unsigned(t.pitch)*32,unsigned(t.format));
+      }
+    }
   } else if (strips) result=triangles ? "pending" : "primitive";
   else return false;
   if (!traceLayers && !strips) return captured;
@@ -441,7 +514,9 @@ bool DekoIndexedProcessor::IssueCopy() {
 void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t height) {
   if (!opened || !register_file_ || !memory_) return;
   if (!gridTrace.empty()) saveTrace(gridTrace,worldFrames);
-  if (!output.Flush()) {
+  const bool presentUi=pending.source==screen::Source::None && haveUi &&
+                       width==screen::width && height==screen::height;
+  if (!presentUi && !output.Flush()) {
     light={};
     pacing.last=0;
     output.EndShadowFrame();
@@ -477,7 +552,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
       std::fprintf(stderr,"[RA3 boot] first 720p image presented\n");
     if (ok && kind==screen::Source::Video && !movies++)
       std::fprintf(stderr,"[RA3 boot] first three-plane movie frame presented\n");
-  } else if (haveUi && width==screen::width && height==screen::height) {
+  } else if (presentUi) {
     if (traceLayers) {
       if (haveInfantry && (++infantryFrames==90 || infantryFrames==450))
         output.SampleLayer("infantry",infantryFrames);
@@ -508,22 +583,34 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
   if (choice!=scene) {
     pacing.last=0;
     scene=choice;
+    viewChanged=true;
     std::fprintf(stderr,"[RA3 view] scene=%u at frame=%u\n",unsigned(scene),worldFrames);
   }
   haveUi=haveWorld=false;
   if ((++swaps%60)==0 || swaps==1) {
     const uint64_t now=duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-    std::fprintf(stderr,"[RA3 layers] frames=%u draws=%u hits=%u missed=%u interval_ms=%llu\n",
-                 uiFrames,uiDraws,cacheHits,uiMiss,(unsigned long long)(lastTick ? now-lastTick : 0));
-    std::fprintf(stderr,"[RA3 scene] frames=%u terrain=%u models=%u batches=%u padding=%u repeats=%u masked=%u details=%u bad_grid=%u effects=%u shadow=%u water=%u fallback=%u tracks=%u\n",
-                 worldFrames,terrainDraws,modelDraws,output.Batches(),padding,repeats,masked,details,rejectedGrids,effects,shadowDraws,
-                 waterDraws,waterFallbacks,trackDraws);
     const auto& w=pacing.window;
-    std::fprintf(stderr,"[RA3 perf] uploads=%u lights=%u infantry=%u recolor=%u missing_masks=%u "
+    char row[1280];
+    const auto n=std::snprintf(row,sizeof(row),
+                 "[RA3 layers] frames=%u draws=%u hits=%u missed=%u interval_ms=%llu "
+                 "grid_hits=%u insets=%u inset_miss=%u gamma=%u\n"
+                 "[RA3 scene] frames=%u terrain=%u models=%u batches=%u padding=%u repeats=%u masked=%u details=%u bad_grid=%u effects=%u shadow=%u water=%u fallback=%u tracks=%u\n"
+                 "[RA3 perf] uploads=%u lights=%u infantry=%u recolor=%u missing_masks=%u "
                  "max_us=%llu ge50=%u ge100=%u light_n=%u light_us=%llu other_n=%u other_us=%llu\n",
+                 uiFrames,uiDraws,cacheHits,uiMiss,(unsigned long long)(lastTick ? now-lastTick : 0),
+                 grids.hits,insetDraws,insetMisses,gammaDraws,
+                 worldFrames,terrainDraws,modelDraws,output.Batches(),padding,repeats,masked,details,rejectedGrids,effects,shadowDraws,
+                 waterDraws,waterFallbacks,trackDraws,
                  uploads,lightUpdates,infantry,colored,maskMisses,
                  (unsigned long long)w.longest,w.over50,w.over100,w.lights,(unsigned long long)w.lightUs,
                  w.others,(unsigned long long)w.otherUs);
+    if (n>0 && size_t(n)<sizeof(row)) {
+      std::fputs(row,stderr);
+      if (viewChanged && reports.count<world::Reports::limit)
+        reports.pending+="[RA3 view] scene="+std::to_string(unsigned(scene))+"\n";
+      viewChanged=false;
+      if (reports.push({row,size_t(n)})) saveReports(reports);
+    }
     pacing.window={};
     lastTick=now;
     const auto f=register_file_->GetTextureFetch(0);

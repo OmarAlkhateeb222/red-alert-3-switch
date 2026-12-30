@@ -34,7 +34,14 @@ python tests/test_public_build.py
 python build.py test --work C:\RA3\work
 ```
 
-The first three commands use synthetic fixtures. The last uses your built shader catalog and needs a desktop OpenGL driver, SDL2, FreeType and libpng. The 0.23.0 desktop suite has 88 checks. A passing desktop run cannot establish Switch performance.
+The first three commands use synthetic fixtures. The last runs 88 checks with your built shader catalog and needs a desktop OpenGL driver, SDL2, FreeType and libpng. A passing desktop run cannot establish Switch performance.
+
+For the additional HUD, terrain and effects tests, use the same private work directory as the build. These tests exercise the translated vertex and fragment shaders on desktop OpenGL. The small video test uses synthetic luma and chroma planes. It checks orientation, color, alpha and the pixels outside the video rectangle.
+
+```powershell
+$work = 'C:\RA3\work'
+python tests/check_screen_draw.py "$work\owner\startup\switch\games\en-es" --effects "$work\owner" --terrain-gpu
+```
 
 To compare two private ARM64 builds, install `unicorn` and `pyelftools` into your Python environment. Run `python tests/check_movie_jobs.py OLD.elf NEW.elf C:\RA3\work\sd\switch\ra3-first-boot\game\default.xex`. This compares memory and register output across 320 synthetic jobs. Instruction counts are specific to those fixtures.
 
@@ -42,8 +49,8 @@ To compare two private ARM64 builds, install `unicorn` and `pyelftools` into you
 
 Open an [issue](https://github.com/OmarAlkhateeb222/red-alert-3-switch/issues) with the commit, map or mission, handheld or docked mode, steps, expected behavior and what you saw. Indicate whether it happens with default settings.
 
-- **Combat drops** · Note army size and whether disabling shadows changes the slowdown. Copy `rex_stderr.log` before restarting and run `python tests/scene_perf.py --segments PATH_TO_LOG` locally. Share the summary for the fight. Incomplete intervals may be omitted.
-- **Missing commander video** · Include the mission and dialogue cue, and whether the voice plays. State whether the main intro movies display normally.
+- **Combat drops** · Note army size and whether disabling shadows changes the slowdown. Copy `ra3-scene.log` before restarting and run `python tests/scene_perf.py --segments PATH_TO_LOG` locally. The renderer saves groups of five 60-swap intervals for up to 600 samples. A forced exit may lose the last group. Use `rex_stderr.log` for longer sessions or earlier builds.
+- **Missing commander video** · Include the mission and dialogue cue, and whether the voice plays. Compare the `insets` and `inset_miss` counts for that segment. They count submitted and rejected small video draws. A submission alone cannot verify what was visible on the screen.
 - **Text colors** · Identify the menu, faction and exact text affected. Mention whether the text remains readable.
 - **Intro playback** · Let the opening movie run for 30 seconds and stay at the menu for a few seconds. The local `ra3-intro.log` records changed images and submissions for up to 90 seconds. Still images may legitimately repeat.
 

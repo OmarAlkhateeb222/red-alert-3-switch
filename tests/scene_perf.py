@@ -7,6 +7,7 @@ from pathlib import Path
 
 PACING = ("max_us", "ge50", "ge100", "light_n", "light_us", "other_n", "other_us")
 COAST = ("water", "fallback", "tracks")
+RENDER = ("grid_hits", "insets", "inset_miss", "gamma")
 
 
 def intervals(lines):
@@ -26,6 +27,7 @@ def intervals(lines):
             previous = current = None
         elif kind == "layers":
             current = {"ms": values.get("interval_ms", 0)}
+            current.update((k, values[k]) for k in RENDER if k in values)
             if "frames" in values:
                 current["presented"] = values["frames"]
         elif current is not None and kind == "scene":
@@ -58,6 +60,8 @@ def intervals(lines):
                         coast = {k: current[k]-previous[k] for k in COAST}
                         if coast["fallback"] <= coast["water"]:
                             delta.update(coast)
+                    if all(k in previous and k in current and current[k]>=previous[k] for k in RENDER):
+                        delta.update((k, current[k]-previous[k]) for k in RENDER)
                     yield mode, current["ms"], delta
             previous, current = current, None
 
@@ -87,6 +91,10 @@ def summarize(path, segments=False):
         if coast:
             print(f"    draws in {len(coast)} intervals  water={sum(d['water'] for d in coast)}  "
                   f"of which fallback={sum(d['fallback'] for d in coast)}  tracks={sum(d['tracks'] for d in coast)}")
+        rendered = [d for _, d in samples if "grid_hits" in d]
+        if rendered:
+            print(f"    in {len(rendered)} intervals  " +
+                  "  ".join(f"{k}={sum(d[k] for d in rendered)}" for k in RENDER))
         timed = [d for _, d in samples if "max_us" in d]
         if timed:
             total = {k: sum(d[k] for d in timed) for k in PACING}

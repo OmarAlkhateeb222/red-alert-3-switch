@@ -14,6 +14,10 @@ class DekoIndexedProcessor final : public IndexedDrawProcessor {
   IndexedStream stream;
   screen::Frame pending;
   screen::MovieHistory video;
+  screen::Inset inset;
+  std::array<LiveTexture,3> insetTextures{};
+  uint32_t insetDraws=0,insetMisses=0,gammaDraws=0;
+  terrain::Cache grids;
   screen::IntroTiming intro;
   uint32_t repeats=0,padding=0;
   uint32_t masked=0,details=0;
@@ -22,6 +26,8 @@ class DekoIndexedProcessor final : public IndexedDrawProcessor {
   uint32_t uploads=0,lightUpdates=0,infantry=0,colored=0,maskMisses=0;
   world::LightHistory light;
   world::Pacing pacing;
+  world::Reports reports;
+  bool viewChanged=false;
   bool traceLayers=false;
   // Each patched fetch layout needs its own declaration, even for a shared program.
   struct Layout {

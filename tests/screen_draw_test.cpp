@@ -145,7 +145,74 @@ int main(int argc,char** argv) {
   }
   std::puts("PASS: quads, triangle lists, RGB10A2, flipped linear/tiled 4:2:0, endian, truncated and overlapping inputs.");
   using namespace ra3::gpu;
+  {
+    Inset inset;
+    for (unsigned w:{288u,512u}) for (bool tiled:{false,true}) {
+      const unsigned addresses[]={addr,0x200000,0x300000};
+      for (unsigned i=0;i<3;++i) {
+        unsigned cols=i ? w/2 : w,rows=i ? 144 : 288,pitch=(cols+255)&~255u;
+        auto tf=descriptor(cols,rows,addresses[i],Format::k_8);
+        tf.pitch=pitch/32;
+        tf.tiled=tiled;
+        tf.endianness=xe::Endian::k8in32;
+        bind(regs,i,tf);
+        for (unsigned y=0;y<rows;++y) for (unsigned x=0;x<cols;++x) {
+          auto offset=tiled ? unsigned(texture_util::GetTiledOffset2D(x,y,pitch,0)) : pitch*y+x;
+          data.at(addresses[i]+(offset^3))=uint8_t(x+3*y+7*i);
+        }
+      }
+      assert(!frame.capture(regs,videoPixel,read) && frame.source==Source::None);
+      assert(inset.capture(regs,read));
+      for (unsigned i=0;i<3;++i) {
+        const auto bytes=std::as_bytes(std::span(inset.planes[i]));
+        const unsigned cols=i ? w/2 : w,rows=i ? 144 : 288;
+        assert(bytes.size()==cols*rows && std::to_integer<int>(bytes[0])==int(7*i));
+        assert(bytes.back()==std::byte((cols-1+3*(rows-1)+7*i)&255));
+      }
+      assert(!inset.capture(regs,[&](uint32_t a,size_t n){return read(a,n-1);}));
+      bind(regs,2,regs.GetTextureFetch(1));
+      assert(!inset.capture(regs,read));
+    }
+    assert(!Inset::supported(W,H) && !Inset::supported(289,288));
+    std::puts("PASS: 288-square and 512-wide insets keep original UV order, padding, tile and endian rules.");
+  }
+  {
+    terrain::Cache grids;
+    std::vector<uint32_t> table(terrain::tableWords);
+    const std::array<uint16_t,6> faces{0,1,2,2,3,0};
+    auto reference=table;
+    assert(terrain::expand(reference,faces));
+    auto first=grids.get(table,faces);
+    assert(std::ranges::equal(first,reference) && grids.hits==0);
+    assert(grids.get(table,faces).data()==first.data() && grids.hits==1);
+    auto invalid=faces;
+    invalid.back()=4;
+    assert(grids.get(table,invalid).empty());
+    table[terrain::cellWords+1]=0x120000;
+    reference=table;
+    assert(terrain::expand(reference,faces));
+    assert(std::ranges::equal(grids.get(table,faces),reference) && grids.hits==1);
+    table.back()=4;
+    reference=table;
+    assert(terrain::expand(reference,faces));
+    assert(std::ranges::equal(grids.get(table,faces),reference) && grids.hits==1);
+    assert(grids.get(table,{}).empty());
+    std::puts("PASS: terrain reuse rejects changed heights, index topology and compacted bases.");
+  }
   world::Pacing pace;
+  {
+    world::Reports reports;
+    assert(reports.push("start\n"));  // close the first snapshot right away
+    assert(reports.pending=="start\n" && reports.fresh);
+    reports.saved();
+    assert(!reports.fresh && reports.pending.empty());
+    for (unsigned i=0;i<4;++i) assert(!reports.push("a\n"));
+    assert(reports.push("end\n") && reports.pending=="a\na\na\na\nend\n");
+    reports.saved();
+    assert(reports.pending.empty());
+    for (unsigned i=6;i<world::Reports::limit;++i) if (reports.push("row\n")) reports.saved();
+    assert(!reports.push("extra\n") && reports.pending.empty());
+  }
   pace.presented(100000,false);
   pace.presented(133000,true);
   pace.presented(183000,false);
@@ -202,6 +269,28 @@ int main(int argc,char** argv) {
   std::fill(data.begin(),data.end(),0);
   ui::Atlas cache;
   IndexedUpload batch{};
+  for (unsigned n:{0u,1u,63u,64u,65u,255u,256u,511u,4096u}) {
+    std::vector<std::byte> a(n+1),b(n+3);
+    assert(ui::equalBytes(a.data()+1,b.data()+3,n));
+    for (unsigned i=0;i<n;++i) {
+      a[i+1]=std::byte{128};
+      assert(!ui::equalBytes(a.data()+1,b.data()+3,n));
+      a[i+1]=std::byte{};
+    }
+  }
+  {
+    // Glyph coverage modulates the vertex tint, including fractional edges.
+    auto glyph=descriptor(256,32,addr,Format::k_8);
+    glyph.swizzle=XE_GPU_MAKE_TEXTURE_SWIZZLE(1,1,1,R);
+    glyph.endianness=xe::Endian::k8in32;
+    data[addr+3]=0; data[addr+2]=127; data[addr+1]=255;
+    assert(cache.prepare(glyph,read,batch,false));
+    assert(batch.rgba[0]==0x00ffffff && batch.rgba[1]==0x7fffffff && batch.rgba[2]==0xffffffff);
+    assert(cache.prepare(glyph,read,batch,true) && batch.rgba.empty());
+    data[addr+2]=128;
+    assert(cache.prepare(glyph,read,batch,true) && batch.rgba[1]==0x80ffffff);
+    assert(!cache.prepare(glyph,[&](uint32_t a,size_t n){return read(a,n-1);},batch,true));
+  }
   for (const auto& l:layouts) {
     auto tf=std::bit_cast<Fetch>(std::array<uint32_t,6>{l[0],addr|l[1],l[2],l[3],3,0xa00});
     assert(cache.prepare(tf,read,batch,true));
@@ -532,6 +621,11 @@ int main(int argc,char** argv) {
     auto bound=GenericVertex::parse(words);
     world::Declaration native;
     assert(bound && bound->key==key && native.bind(words,*bound,map));
+    if (key==ui::render2D || key==ui::movieVertex) {
+      auto input=VertexDeclaration::bind(words,*bound,map,0);
+      assert(input && ui::geometry(regs,*input,read,batch));
+      assert(batch.vertices.size()==48 && batch.indices[5]==3);
+    }
     assert(native.buffers==1 && native.count==vs->count);
     assert(ui::geometry(regs,native,read,batch) && batch.vertices.size()==16 && batch.indices[5]==3);
     uint32_t raw;

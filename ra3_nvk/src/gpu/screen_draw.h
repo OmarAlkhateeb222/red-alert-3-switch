@@ -102,6 +102,36 @@ std::optional<Plane> plane(const Fetch& tf,uint32_t w,uint32_t h,Read&& read) {
   return Plane{bytes,pitch,flips[unsigned(tf.endianness)],bool(tf.tiled)};
 }
 
+// Smaller movies are textured geometry in the scene. Keep the original
+// row order for the guest UVs and leave the full-screen Frame untouched.
+struct Inset {
+  std::array<std::vector<uint32_t>,3> planes;
+  static bool supported(unsigned w,unsigned h) { return (w==288 || w==512) && h==288; }
+  template<class Read>
+  bool capture(const Registers& regs,Read&& read) {
+    const auto first=regs.GetTextureFetch(0);
+    const unsigned w=first.size_2d.width+1,h=first.size_2d.height+1;
+    if (!supported(w,h)) return false;
+    const auto second=regs.GetTextureFetch(1),third=regs.GetTextureFetch(2);
+    if (second.base_address==third.base_address || first.base_address==second.base_address ||
+        first.base_address==third.base_address) return false;
+    auto y=plane(first,w,h,read),u=plane(second,w/2,h/2,read),v=plane(third,w/2,h/2,read);
+    if (!y || !u || !v) return false;
+    auto copy=[&](unsigned i,const Plane& p,unsigned cols,unsigned rows) {
+      planes[i].resize(cols*rows/4);
+      auto* dst=reinterpret_cast<uint8_t*>(planes[i].data());
+      for (unsigned row=0;row<rows;++row,dst+=cols) {
+        if (!p.tiled && !p.flip) std::memcpy(dst,p.bytes.data()+row*p.pitch,cols);
+        else for (unsigned x=0;x<cols;++x) dst[x]=uint8_t(p.sample(x,row));
+      }
+    };
+    copy(0,*y,w,h);
+    copy(1,*u,w/2,h/2);
+    copy(2,*v,w/2,h/2);
+    return true;
+  }
+};
+
 // video.fxo samples x from textures 0,1,2. The three dot products use
 // ZYX, XYZ and ZXY, respectively. Convert the coefficients once per draw.
 struct ColorMatrix {

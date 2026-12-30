@@ -1,5 +1,8 @@
 #pragma once
 #include "framebuffer.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 // The title's Render2D batches use a position, UV and diffuse color. They can
 // reference a subrectangle of a much larger atlas, including a 4096x1024 BC3.
@@ -10,6 +13,8 @@ using screen::Registers;
 using screen::Fetch;
 constexpr uint64_t render2D=0xA09D15C344237F6Bull;
 constexpr uint64_t observedVertex=0xA1E54232BBC24282ull;
+constexpr uint64_t movieVertex=0xBEECAB170DC8D7A4ull;
+constexpr uint64_t gammaPixel=0xA485E7DB21092E79ull;
 
 inline bool candidate(const Registers& regs,xe::PrimitiveType type,uint32_t count,
                       bool indexed,bool explicitMode,bool allowQuads=false,bool allowStrips=false) {
@@ -160,6 +165,21 @@ inline Fetch atlasKey(Fetch tf) {
   return tf;
 }
 
+// Texture validation needs equality only. Reduce a whole cache line at
+// once on the Switch, including unaligned mappings and a short final row.
+inline bool equalBytes(const std::byte* a,const std::byte* b,size_t size) {
+#if defined(__aarch64__)
+  for (;size>=64;size-=64,a+=64,b+=64) {
+    auto diff=[&](unsigned i) {
+      return veorq_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(a+i)),
+                      vld1q_u8(reinterpret_cast<const uint8_t*>(b+i)));
+    };
+    if (vmaxvq_u8(vorrq_u8(vorrq_u8(diff(0),diff(16)),vorrq_u8(diff(32),diff(48))))) return false;
+  }
+#endif
+  return !size || !std::memcmp(a,b,size);
+}
+
 // Cache only when the entire mapped base level still matches. Guest addresses
 // are recycled during loading. A matching address alone isn't a cache hit.
 struct Atlas {
@@ -181,7 +201,7 @@ struct Atlas {
     if (src.size()!=length) return false;
     out.rgba.clear();
     if (resident && bytes.size()==length && !std::memcmp(&tf,&descriptor,sizeof(tf)) &&
-        !std::memcmp(src.data(),bytes.data(),length)) return true;
+        equalBytes(src.data(),bytes.data(),length)) return true;
     bytes.assign(src.begin(),src.end());
     descriptor=tf;
     out.rgba.resize(length/4);
@@ -198,7 +218,7 @@ struct Atlas {
     if (!screen::baseLevel(tf,w,h) || h>2048 || w*h>2048*2048) return false;
     if (resident && !bytes.empty() && !std::memcmp(&tf,&descriptor,sizeof(tf))) {
       auto now=read(uint32_t(tf.base_address)<<12,bytes.size());
-      if (now.size()==bytes.size() && !std::memcmp(now.data(),bytes.data(),bytes.size())) {
+      if (now.size()==bytes.size() && equalBytes(now.data(),bytes.data(),bytes.size())) {
         out.rgba.clear();
         return true;
       }
@@ -210,6 +230,17 @@ struct Atlas {
     };
     auto level=tf;
     level.mip_max_level=0;
+    if (!native && tf.swizzle==XE_GPU_MAKE_TEXTURE_SWIZZLE(1,1,1,R) &&
+        !tf.num_format && !tf.exp_adjust && !tf.packed_mips) {
+      auto coverage=screen::plane(tf,w,h,map);
+      if (!coverage) return false;
+      out.rgba.resize(w*h);
+      for (unsigned y=0;y<h;++y) for (unsigned x=0;x<w;++x)
+        out.rgba[y*w+x]=0xffffffu|(coverage->sample(x,y)<<24);
+      bytes.assign(source.begin(),source.end());
+      descriptor=tf;
+      return true;
+    }
     auto pixels=native ? texture::decode(level,map,true) : screen::color(tf,map);
     if (!pixels || source.empty()) return false;
     bytes.assign(source.begin(),source.end());

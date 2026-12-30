@@ -84,7 +84,7 @@ with TemporaryDirectory(dir="out") as temp:
         archive=Path(temp)/"world.bin"
         effects=args.effects
         with archive.open("wb") as dst:
-            for shader in sorted((effects/"translated/host").glob("*.gvert.glsl")):
+            for shader in sorted((effects/"runtime-depth/host").glob("*.gvert.glsl")):
                 name=re.search(r"shader_([A-F0-9]+)\.vert",shader.read_text().splitlines()[1])[1]
                 code=(effects/"programs/vs_g"/f"shader_{name}.ucode.bin.vert").read_bytes()
                 key=shader.name[7:23]
@@ -105,19 +105,24 @@ with TemporaryDirectory(dir="out") as temp:
         vertex=Path(temp)/"grid.vert"
         import world_effects
         fragments=world_effects.generate(Path(temp))
+        host=args.effects/"runtime-depth/host"
+        for vs,ps,mode in (("BEECAB170DC8D7A4","0562B42EC70DC083","--inset"),
+                           ("A09D15C344237F6B","A485E7DB21092E79","--tint")):
+            subprocess.run([gpu,host/f"shader_{vs}.gvert.glsl",host/f"shader_{ps}.frag.glsl",mode],
+                           check=True,timeout=20)
         for ocean in world_effects.ocean_vertices(Path(temp),args.effects/"runtime-depth/romfs/shaders"):
             mode="--ocean124" if "949B771EE8BB41AF" in ocean.name else "--ocean33"
             for name in ("water","water_detail","water_coast","water_sky"):
                 subprocess.run([gpu,ocean,fragments[name],mode],check=True,timeout=20)
-        tracks=args.effects/"translated/host/shader_8B85C82194E92CDF.gvert.glsl"
+        tracks=host/"shader_8B85C82194E92CDF.gvert.glsl"
         subprocess.run([gpu,tracks,fragments["tracks"],"--tracks"],check=True,timeout=20)
         for key,kind in sorted(live_pairs):
-            live=args.effects/"translated/host"/f"shader_{key}.gvert.glsl"
+            live=host/f"shader_{key}.gvert.glsl"
             subprocess.run([gpu,live,fragments[kind],"--link"],check=True,timeout=20,stdout=subprocess.DEVNULL)
         print(f"PASS: {len(live_pairs)} captured vertex and fragment program pairs linked.",flush=True)
         fragment=fragments["terrain"]
         subprocess.run([gpu,world_effects.SOURCE/"terrain_grid.vert",fragment,"--native"],check=True,timeout=20)
-        source=grid.specialize((args.effects/"translated/host"/(grid.STEM+".gvert.glsl")).read_text(),
+        source=grid.specialize((host/(grid.STEM+".gvert.glsl")).read_text(),
                               (args.effects/"runtime-depth/romfs/shaders"/(grid.STEM+".gmap")).read_bytes())
         vertex.write_text(source)
         subprocess.run([gpu,vertex,fragment,"--link"],check=True,timeout=20)
@@ -125,7 +130,7 @@ with TemporaryDirectory(dir="out") as temp:
         vertex.write_text(source[:source.rindex("}")]+"values[gl_VertexID]=vec4(in_0.xy,in_5.x,in_6.z);\n}\n")
         subprocess.run([gpu,vertex,fragment],check=True,timeout=20)
         detail=fragment.with_name("terrain_overlay.frag")
-        live=args.effects/"translated/host/shader_43ADBB74D4A416B1.gvert.glsl"
+        live=host/"shader_43ADBB74D4A416B1.gvert.glsl"
         subprocess.run([gpu,live,detail,"--link"],check=True,timeout=20)
         vertex.write_text("""#version 460
 layout(location=0) out vec4 uv;

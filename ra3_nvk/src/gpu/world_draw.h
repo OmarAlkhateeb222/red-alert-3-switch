@@ -1,6 +1,8 @@
 #pragma once
 #include "ui_draw.h"
 #include "terrain_mesh.h"
+#include <string>
+#include <string_view>
 
 // The light camera has a private target. Keep its draws out of the scene color buffer.
 namespace ra3::gpu::world {
@@ -69,6 +71,25 @@ inline std::optional<Material> material(uint64_t ps,uint64_t vs=0) {
 inline bool recolor(const frame::State& state) {
   return (std::bit_cast<uint32_t>(state.system[16])&1u)!=0;
 }
+
+// HOME can end the process without closing stderr. Checkpoint complete
+// intervals in small groups, limiting both memory and SD use per launch.
+struct Reports {
+  static constexpr unsigned limit=600;
+  std::string pending;
+  unsigned count=0;
+  bool fresh=true;
+  bool push(std::string_view row) {
+    if (count>=limit) return false;
+    pending+=row;
+    ++count;
+    return count%5==1 || count==limit;
+  }
+  void saved() {
+    pending.clear();
+    fresh=false;
+  }
+};
 
 // Measure the gap between consecutive game presentations. Never bridge a
 // menu, movie, failed swap or scene-mode change. Keep the prior timestamp

@@ -295,7 +295,7 @@ class LiveBatch {
               std::span<const dk::ImageDescriptor* const> extra={},
               std::span<const uint32_t> grid={},bool pixelBank=false,
               const LiveTexture* aux1=nullptr,const LiveTexture* aux2=nullptr) {
-    if (!extra.empty() && (!second || (extra.size()!=1 && extra.size()!=3 && extra.size()!=6))) return false;
+    if (!extra.empty() && (!second || (extra.size()!=1 && extra.size()!=3 && extra.size()!=7))) return false;
     auto* mesh=decl ? decl->cached : nullptr;
     const auto vertices=grid.empty() ? std::span<const uint32_t>(mesh ? mesh->packed : src.vertices) : grid;
     if (!src.fetch || vertices.empty() || src.indices.empty() ||

@@ -22,6 +22,7 @@ layout(binding=4) uniform sampler2D shadows;
 layout(binding=5) uniform samplerCube environment;
 layout(binding=6) uniform sampler2D mirrorMap;
 layout(binding=7) uniform sampler2D wakeMap;
+layout(binding=8) uniform sampler2D movingShadows;
 layout(location=6) in vec3 mirrorUV;
 layout(location=7) in vec3 wakeUV;
 
@@ -98,13 +99,15 @@ void main() {
     depth=waterDepth(texelFetch(floorZ,ivec2(gl_FragCoord.xy),0).r);
     vec2 bend=normal.xy*vec2(.024,.043)*smoothstep(.5,24.,depth);
     vec2 refractUV=clamp(screen+bend,.5/size,1.-.5/size);
-    vec3 base=texture(scene,screen).rgb;
+    vec4 underside=texelFetch(scene,ivec2(gl_FragCoord.xy),0);
+    vec3 base=underside.rgb;
+    bool hull=abs(underside.a-1./255.)<.5/255.;
     vec3 bent=texture(scene,refractUV).rgb;
     // Suppress distortion across foreground units or the skyline.
-    seabed=mix(base,bent,1.-smoothstep(.10,.30,length(base-bent)));
+    seabed=hull ? base : mix(base,bent,1.-smoothstep(.10,.30,length(base-bent)));
     // Advance crests down the depth gradient, towards the sand. Derive
     // their phase from the same world coordinates across all four patches.
-    if (depth<24.) {
+    if (!hull && depth<24.) {
         vec2 f=textureLod(foamMap,foamUV.xy,0.).rg*textureLod(foamMap,foamUV.zw,0.).rg;
         float froth=water.y>.5 ? dot(f,vec2(.5)) : .35+.22*swell.x;
         float phase=depth*.0625+water.x*(20./6.2831853)+dot(swell,vec2(.054,.027))+.09*froth;
@@ -117,8 +120,14 @@ void main() {
     }
     if (water.z>.5 && lightClip.w>1e-5) {
         vec3 q=lightClip.xyz/lightClip.w;
-        if (all(greaterThanEqual(q,vec3(0.))) && all(lessThanEqual(q,vec3(1.))))
-            shadow=mix(.60,1.,step(q.z-.0005,texelFetch(shadows,ivec2(q.xy*1023.),0).r));
+        if (all(greaterThanEqual(q,vec3(0.))) && all(lessThanEqual(q,vec3(1.)))) {
+            float z=1.;
+            if ((int(water.z)&1)!=0) z=texelFetch(shadows,ivec2(q.xy*1023.),0).r;
+#ifdef WATER_SKY
+            if (water.z>=2.) z=min(z,texelFetch(movingShadows,ivec2(q.xy*511.),0).r);
+#endif
+            shadow=mix(.60,1.,step(q.z-.0005,z));
+        }
     }
 #endif
     vec3 deep=vec3(.015,.17,.30), shallow=vec3(.065,.56,.57);
@@ -159,6 +168,15 @@ void main() {
     float glint=pow(max(0.,dot(r,normalize(vec3(.32,.53,.79)))),92.);
     float fresnel=.12+.72*(1.-facing)*(1.-facing);
     vec3 lit=mix(sea,sky,fresnel)+sun*glint*.62;
+#endif
+#ifdef WATER_COAST
+    // Keep the model visible through the surface, including under its own wake.
+    if (hull) {
+        float amount=1.-exp2(-min(depth,160.)*.019);
+        vec3 submerged=mix(base*vec3(.55,.85,.94),vec3(.015,.20,.31),.20+.76*amount);
+        lit=mix(submerged,lit,.09+.14*amount);
+        foam=min(foam,.08);
+    }
 #endif
     color=vec4(shadow*mix(lit,vec3(.88,.96,1.)*sun,foam),
 #ifdef WATER_COAST

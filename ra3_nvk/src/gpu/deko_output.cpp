@@ -48,10 +48,13 @@ struct IndexedOutput::Context {
   dk::UniqueMemBlock clipStorage;
   dk::Image clip;
   bool clipStarted=false;
-  dk::UniqueMemBlock lightStorage,lightDepthStorage;
-  dk::Image light,lightDepth;
-  dk::ImageDescriptor lightView{};
-  bool lightReady=false;
+  struct LightMap {
+    dk::UniqueMemBlock storage,depthStorage;
+    dk::Image image,depth;
+    dk::ImageDescriptor view{};
+    bool ready=false;
+  };
+  LightMap scenery,moving;
   bool worldReady=false;
   std::optional<frame::Target> current,depthKey;
 
@@ -163,8 +166,7 @@ struct IndexedOutput::Context {
     }
     return true;
   }
-  bool prepareLight() {
-    constexpr unsigned size=world::shadowSize;
+  bool prepareLight(LightMap& map,unsigned size) {
     auto allocate=[&](dk::UniqueMemBlock& storage,dk::Image& image,DkImageFormat format) {
       if (storage) return true;
       dk::ImageLayout layout;
@@ -175,9 +177,9 @@ struct IndexedOutput::Context {
       image.initialize(layout,storage,0);
       return true;
     };
-    if (!allocate(lightStorage,light,DkImageFormat_R32_Float) ||
-        !allocate(lightDepthStorage,lightDepth,DkImageFormat_Z24S8)) return false;
-    lightView.initialize(dk::ImageView(light));
+    if (!allocate(map.storage,map.image,DkImageFormat_R32_Float) ||
+        !allocate(map.depthStorage,map.depth,DkImageFormat_Z24S8)) return false;
+    map.view.initialize(dk::ImageView(map.image));
     return true;
   }
   bool prepareClip() {
@@ -314,7 +316,11 @@ const IndexedOutput::WorldProgram* IndexedOutput::LookupWorld(const GenericVerte
 }
 
 bool IndexedOutput::Flush() { return Healthy() && ctx->batch.flush(); }
-void IndexedOutput::EndShadowFrame() { if (ctx) ctx->lightReady=false; }
+void IndexedOutput::EndShadowFrame(bool keep) {
+  if (!ctx) return;
+  ctx->moving.ready=false;
+  if (!keep) ctx->scenery.ready=false;
+}
 bool IndexedOutput::Upload(LiveTexture& texture,std::span<const uint32_t> data,bool moviePlane) {
   return Healthy() && ctx->batch.open(ctx->device,ctx->queue) && ctx->batch.upload(texture,data,moviePlane);
 }
@@ -348,12 +354,14 @@ bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const Indexe
       mask ? &mask->descriptor : nullptr);
   }
   if (program && material && material->shadow()) {
-    if (!declaration || (!ctx->lightReady && !ctx->prepareLight())) return false;
+    const bool mobile=state.system[11]>.5f;
+    auto& map=mobile ? ctx->moving : ctx->scenery;
+    const unsigned size=mobile ? world::mobileShadowSize : world::shadowSize;
+    if (!declaration || (!map.ready && !ctx->prepareLight(map,size))) return false;
     const auto& pixel=material->solidShadow() ? ctx->solidShadow : ctx->worldPixels[size_t(material->pass)];
-    if (!ctx->batch.submit(src,{program->vertex,pixel,ctx->light,
-            world::shadowSize,world::shadowSize,state.system,state.raster,&ctx->lightDepth},
-            atlas,declaration,ctx->lightReady ? Clear::None : Clear::Light)) return false;
-    ctx->lightReady=true;
+    if (!ctx->batch.submit(src,{program->vertex,pixel,map.image,size,size,state.system,state.raster,&map.depth},
+            atlas,declaration,map.ready ? Clear::None : Clear::Light)) return false;
+    map.ready=true;
     return true;
   }
   const bool solidClip=!material && pixelKey!=screen::videoPixel && ui::solidClip(state);
@@ -400,7 +408,8 @@ bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const Indexe
     const auto* pixel=material->pass==world::Pass::Direct ? nullptr : &ctx->worldPixels[size_t(material->pass)];
     auto system=state.system;
     const dk::ImageDescriptor* second=nullptr;
-    const dk::ImageDescriptor* extras[6]{};
+    const dk::ImageDescriptor* extras[7]{};
+    const unsigned shadows=unsigned(ctx->scenery.ready)+2*unsigned(ctx->moving.ready);
     unsigned extraCount=0;
     if (material->translated()) {
       // Use the packaged translation, including the game's noise map,
@@ -420,28 +429,30 @@ bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const Indexe
                    pixelKey==0xFDB04BDA9791E827ull || pixelKey==0x6E30F1CF74416B19ull ? 3.f : 0.f;
       }
     } else if (material->terrain()) {
-      system[11]=ctx->lightReady ? 1.f : 0.f;
-      second=ctx->lightReady ? &ctx->lightView : &atlas->descriptor;
+      system[11]=float(shadows);
+      second=ctx->scenery.ready ? &ctx->scenery.view : &atlas->descriptor;
+      extras[extraCount++]=ctx->moving.ready ? &ctx->moving.view : &atlas->descriptor;
     } else if (material->water() && atlas) {
       pixel=&ctx->waterDetail;
       if (!startDepth && ctx->current->width==width && ctx->current->height==height && ctx->captureOcean()) {
         pixel=sky ? &ctx->waterSky : &ctx->waterCoast;
         second=mask ? &mask->descriptor : &atlas->descriptor;
         system[53]=mask ? 1.f : 0.f;
-        system[54]=ctx->lightReady ? 1.f : 0.f;
+        system[54]=float(sky ? shadows : shadows&1u);
         extras[0]=&ctx->sceneView;
         extras[1]=&ctx->floorView;
-        extras[2]=ctx->lightReady ? &ctx->lightView : &atlas->descriptor;
+        extras[2]=ctx->scenery.ready ? &ctx->scenery.view : &atlas->descriptor;
         extraCount=3;
         if (sky) {
           extras[extraCount++]=&sky->descriptor;
           extras[extraCount++]=(unsigned(system[55])&1) ? &ctx->mirrorView : &ctx->sceneView;
           extras[extraCount++]=(unsigned(system[55])&2) ? &ctx->wakeView : &ctx->sceneView;
+          extras[extraCount++]=ctx->moving.ready ? &ctx->moving.view : &ctx->sceneView;
         }
       }
       if (!ctx->reportedOcean) {
         std::fprintf(stderr,"[RA3 ocean] scene=%u foam=%u sky=%u shadows=%u\n",
-            unsigned(extraCount!=0),unsigned(mask!=nullptr),unsigned(extraCount==6),unsigned(ctx->lightReady));
+            unsigned(extraCount!=0),unsigned(mask!=nullptr),unsigned(extraCount==7),shadows);
         ctx->reportedOcean=true;
       }
     } else if (material->pass==world::Pass::Particle || material->pass==world::Pass::Distort) {

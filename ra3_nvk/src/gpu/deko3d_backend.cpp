@@ -115,6 +115,8 @@ bool DekoIndexedProcessor::SetupContext() {
   bolts=lasers=lines=beamFallbacks=beamMisses=0;
   marks=highlightTests=outlined=reflected=0;
   fogFrames=mirrorDraws=wakeDraws=waterMirrors=waterWakes=underwater=0;
+  movingCasters=movingFrames=hullDraws=0;
+  movingDrawn=false;
   fogReady=fogChecked=false;
   mirror=wakes={};
   mirrorProbes=0;
@@ -233,6 +235,15 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     if (!ui::geometry(regs,native,read,src,material->effect() || ocean,material->translated(),
                       material->strips(),material->beam())) return "mesh";
     if (material->terrain() || (ocean && light.reuse())) light.terrain(src.vertexConstants);
+    if (material->shadow()) {
+      light.caster(src.vertexConstants);
+      if (scene!=View::FullShadows && world::mobileCaster(pixelKey_)) {
+        state->system[11]=1.f;
+        auto& r=state->raster;
+        const unsigned right=(r.x+r.width+1)/2,bottom=(r.y+r.height+1)/2;
+        r.x/=2; r.y/=2; r.width=right-r.x; r.height=bottom-r.y;
+      }
+    }
     if ((reflect || wake) && !view.ready && !view.project(src.vertexConstants,*state,wake))
       return "water-camera";
     if (ocean) {
@@ -356,8 +367,9 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     if (!((bc || cube) && slot->storage && slot->checked==swaps+1 &&
           !std::memcmp(&tf,&slot->source.descriptor,sizeof(tf)))) {
       const bool resident=bool(slot->storage);
+      const bool stableWorld=bc && material && !material->effect() && !material->water();
       if (cube ? !slot->source.oceanCube(tf,read,src,resident)
-               : !slot->source.prepare(tf,read,src,resident,bc)) return nullptr;
+               : !slot->source.prepare(tf,read,src,resident,bc,stableWorld ? swaps+1 : 0)) return nullptr;
     }
     if (!src.rgba.empty()) {
       if (cube && !waterDraws) {
@@ -468,6 +480,15 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     sampled=true;
   }
   if (!material) compositeOutlines();
+  // The pre-water RGBA8 snapshot otherwise contains no way to distinguish
+  // shallow hulls from sand. Reserve one alpha value on opaque unit pixels.
+  // Leave blended draws, reflections, terrain and selection stencil intact.
+  const bool hull=material && pixelKey_==0x82E78FD6D37E0C68ull && !reflect &&
+                  state->raster.blend==RasterOptions::Blend::Replace && (state->raster.writeMask&7)==7;
+  if (hull) {
+    state->system[57]=1.f;
+    state->raster.writeMask|=8;
+  }
   const bool first=reflect || wake ? !view.ready : !haveUi;
   if (!output.DrawLayer(id,*state,src,slot,mask,first,program,material ? &native : nullptr,
                        material ? &*material : nullptr,sky,grid,pixelKey_)) {
@@ -485,9 +506,16 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     return wake ? "wake" : "reflection";
   }
   if (pixelKey_==world::underwaterPixel) ++underwater;
+  hullDraws+=hull;
   if (material && material->shadow()) {
-    if (!light.rendered) ++lightUpdates;
-    light.rendered=true;
+    if (state->system[11]>.5f) {
+      ++movingCasters;
+      if (!movingDrawn) ++movingFrames;
+      movingDrawn=true;
+    } else {
+      if (!light.rendered) ++lightUpdates;
+      light.rendered=true;
+    }
     ++shadowDraws;
     return "shadow";
   }
@@ -603,7 +631,7 @@ bool DekoIndexedProcessor::CaptureScreen(rex::graphics::xenos::PrimitiveType pri
     // shadow draws. The main camera rebuilds its own depth from color draws.
     if (material && material->shadow()) {
       const auto br=regs.Get<screen::reg::PA_SC_WINDOW_SCISSOR_BR>();
-      if (light.reuse() || scene==overlay::SceneView::NoShadows ||
+      if ((light.reuse() && !world::mobileCaster(pixelKey_)) || scene==overlay::SceneView::NoShadows ||
           br.br_x!=world::shadowSize || br.br_y!=world::shadowSize) return true;
     }
     const auto before=uiDraws;
@@ -784,9 +812,10 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
   else mirror={};
   wakes={};
   fogChecked=fogReady=false;
-  if (!light.advance(ok && haveWorld && choice==scene &&
-                     scene!=overlay::SceneView::NoShadows && scene!=overlay::SceneView::FullShadows,pacing.busy))
-    output.EndShadowFrame();
+  movingDrawn=false;
+  const bool keep=light.advance(ok && haveWorld && choice==scene &&
+                     scene!=overlay::SceneView::NoShadows && scene!=overlay::SceneView::FullShadows,pacing.busy);
+  output.EndShadowFrame(keep);
   if (choice!=scene) {
     pacing.reset();
     scene=choice;
@@ -807,6 +836,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  "clip_writes=%u clip_tests=%u pipelined=%u props=%u cliffs=%u "
                  "video=%u changes=%u held_copies_saved=%u busy=%u mesh_hits=%u "
                  "large_hits=%u mesh_misses=%u resident_kib=%llu "
+                 "moving_casters=%u moving_frames=%u hull_draws=%u "
                  "fog=%u mirror=%u wakes=%u water_mirror=%u water_wakes=%u underwater=%u "
                  "max_us=%llu ge50=%u ge100=%u light_n=%u light_us=%llu other_n=%u other_us=%llu\n",
                  uiFrames,uiDraws,cacheHits,uiMiss,(unsigned long long)(lastTick ? now-lastTick : 0),
@@ -818,6 +848,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  clipWrites,clipTests,output.Pipelined(),propDraws,cliffDraws,
                  movies,movieChanges,heldCopies,unsigned(pacing.busy),meshes.hits,
                  meshes.largeHits,meshes.misses,(unsigned long long)(output.SavedVertexBytes()/1024),
+                 movingCasters,movingFrames,hullDraws,
                  fogFrames,mirrorDraws,wakeDraws,waterMirrors,waterWakes,underwater,
                  (unsigned long long)w.longest,w.over50,w.over100,w.lights,(unsigned long long)w.lightUs,
                  w.others,(unsigned long long)w.otherUs);

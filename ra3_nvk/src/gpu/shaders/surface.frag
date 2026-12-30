@@ -42,5 +42,8 @@ void main() {
         if (!pass) discard;
     }
     if (surface.mirror.x>.5) texel.a=1.;
+#ifdef TEAM
+    if (surface.mirror.y>.5) texel.a=1./255.;
+#endif
     color=texel;
 }

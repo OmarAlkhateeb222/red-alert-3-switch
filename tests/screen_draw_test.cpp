@@ -274,6 +274,35 @@ int main(int argc,char** argv) {
     reuse.ground=reuse.valid=reuse.rendered=true;
     assert(reuse.advance(true,true) && reuse.remaining==5);
     assert(!reuse.advance(false,true));
+    assert(world::mobileCaster(0xD38A4D72B8D19AEBull));
+    assert(world::mobileCaster(0xF0726921B600A976ull));
+    assert(!world::mobileCaster(0));
+    std::array<uint32_t,1024> caster{};
+    for (unsigned f=1;f<=12;++f) {
+      caster.fill(f);
+      reuse.caster(caster);
+      assert(caster[119*4]==1+(f-1)/6*6 && caster[122*4+3]==caster[119*4]);
+      assert(caster[124*4]==f && caster[180*4]==f);
+      reuse.rendered=reuse.ground=true;
+      reuse.terrain(caster);
+      assert(reuse.advance(true,true)==(f%6!=0));
+    }
+  }
+  {
+    ui::MaterialScan check;
+    std::vector<std::byte> bytes(131072),source(bytes);
+    for (unsigned frame=1;frame<=4;++frame) assert(check.matches(source,bytes,frame));
+    source[8000]=std::byte{3};
+    for (unsigned frame=5;frame<8;++frame) assert(check.matches(source,bytes,frame));
+    assert(!check.matches(source,bytes,8));
+    bytes=source;
+    for (unsigned frame=9;frame<=12;++frame) assert(check.matches(source,bytes,frame));
+    source.back()=std::byte{1};
+    assert(!check.matches(source,bytes,13));
+    bytes=source;
+    for (unsigned frame=14;frame<=17;++frame) assert(check.matches(source,bytes,frame));
+    source[8001]=std::byte{7};
+    assert(!check.matches(source,bytes,19));
   }
 
   for (unsigned n:{1u,2u,3u,4u,7u,8u,9u,15u,16u,19u,606u,9867u,65535u}) {

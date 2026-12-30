@@ -11,6 +11,13 @@ namespace xe=rex::graphics::xenos;
 namespace reg=rex::graphics::reg;
 using screen::Registers;
 constexpr unsigned shadowSize=1024;
+constexpr unsigned mobileShadowSize=shadowSize/2;
+// Pixel programs from Objects (including treads), Infantry and the two W3D
+// families. Buildings, cliffs and foliage remain in the scenery map.
+inline bool mobileCaster(uint64_t pixel) {
+  return pixel==0xD38A4D72B8D19AEBull || pixel==0xF0726921B600A976ull ||
+         pixel==0xEBEAFBBD97E2FBA3ull || pixel==0x93CAF38DCDCB737Aull;
+}
 enum class Pass { Surface, Ground, Detail, Shadow, Infantry, Team, Water, Tracks, Sprite, Trail, Flash, Particle, Distort, Wake, Beam, Direct };
 constexpr unsigned oceanTarget=512;
 constexpr unsigned oceanResolution=256;
@@ -211,7 +218,19 @@ struct LightHistory {
   unsigned remaining=0;
   bool rendered=false,valid=false,ground=false;
   std::array<uint32_t,16> matrix{};
+  std::array<uint32_t,16> camera{};
+  bool cameraReady=false;
   bool reuse() const { return remaining!=0; }
+  // A cached receiver uses the matching light camera. Replace only its
+  // projection rows. Model and bone transforms at c124+ must stay live.
+  void caster(Bank& bank) {
+    auto* at=bank.data()+119*4;
+    if (reuse() && cameraReady) std::copy(camera.begin(),camera.end(),at);
+    else if (!cameraReady) {
+      std::copy_n(at,16,camera.begin());
+      cameraReady=true;
+    }
+  }
   void terrain(std::array<uint32_t,1024>& bank) {
     auto* projection=bank.data()+113*4;
     if (reuse()) std::copy(matrix.begin(),matrix.end(),projection);
@@ -227,6 +246,7 @@ struct LightHistory {
     else remaining=busy ? 5 : 2;
     ground=rendered=false;
     valid=reuse();
+    if (!valid) cameraReady=false;
     return valid;
   }
 };

@@ -8,6 +8,7 @@ from switch_build import prepare_sdk, source
 
 
 patched = ["include/rex/rex_app.h", "include/rex/logging/api.h", "include/rex/ui/imgui_dialog.h",
+           "src/ui/switch_apm.cpp",
            "src/input/input_system.cpp", "src/input/switch/switch_input_driver.cpp",
            "src/ui/rex_app.cpp", "src/ui/switch_perf.cpp", "src/ui/imgui_drawer.cpp",
            "src/core/guest_memory_switch.cpp", "src/core/logging.cpp", "src/system/xthread.cpp",
@@ -25,7 +26,7 @@ units = ["src/system/xmemory.cpp", "src/system/thread_state.cpp", "src/system/th
          "src/ui/graphics_upload_buffer_pool.cpp", "src/ui/menu_item.cpp",
          "src/ui/windowed_app_main_switch.cpp", "src/ui/windowed_app_context_switch.cpp",
          "src/ui/windowed_app_context.cpp", "src/ui/windowed_app.cpp", "src/ui/window_switch.cpp",
-         "src/ui/window.cpp", "src/ui/switch_apm.cpp", "src/ui/switch_sysclk.cpp",
+         "src/ui/window.cpp", "src/ui/switch_sysclk.cpp",
          "src/ui/switch_saltynx.cpp", "src/system/gpu_plugin_loader.cpp", "src/system/runtime.cpp",
          "src/filesystem/first_launch.cpp", "src/filesystem/disc_image_extract.cpp",
          "src/filesystem/device.cpp", "src/filesystem/entry.cpp", "src/filesystem/virtual_file_system.cpp",

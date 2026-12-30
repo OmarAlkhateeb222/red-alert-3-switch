@@ -17,7 +17,7 @@ struct TranslatedDraw {
   enum class Clear { None,Color,Depth,ColorDepth,Light };
   struct Table {
     static constexpr unsigned count=768;
-    static constexpr unsigned images=8;
+    static constexpr unsigned images=9;
     static constexpr unsigned samplers=10;
     unsigned slot;
     bool sameTarget,textured;
@@ -129,7 +129,7 @@ struct TranslatedDraw {
       const auto handle=[&](unsigned n){
         return dkMakeTextureHandle(Table::images*i+n,n<3 ? table->sampler[n] : 0u);
       };
-      if (textureCount==8) cmd.bindTextures(DkStage_Fragment,0,{handle(0),handle(1),handle(2),handle(3),handle(4),handle(5),handle(6),handle(7)});
+      if (textureCount==9) cmd.bindTextures(DkStage_Fragment,0,{handle(0),handle(1),handle(2),handle(3),handle(4),handle(5),handle(6),handle(7),handle(8)});
       else if (textureCount==5) cmd.bindTextures(DkStage_Fragment,0,{handle(0),handle(1),handle(2),handle(3),handle(4)});
       else if (textureCount==3) cmd.bindTextures(DkStage_Fragment,0,{handle(0),handle(1),handle(2)});
       else if (secondTexture) cmd.bindTextures(DkStage_Fragment,0,{handle(0),handle(1)});

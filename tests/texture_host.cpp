@@ -83,6 +83,7 @@ int main(int argc, char** argv) {
   LOAD(PFNGLGENTEXTURESPROC, glGenTextures);
   LOAD(PFNGLBINDTEXTUREPROC, glBindTexture);
   LOAD(PFNGLTEXIMAGE2DPROC, glTexImage2D);
+  LOAD(PFNGLTEXSUBIMAGE2DPROC, glTexSubImage2D);
   LOAD(PFNGLTEXPARAMETERIPROC, glTexParameteri);
   LOAD(PFNGLGENFRAMEBUFFERSPROC, glGenFramebuffers);
   LOAD(PFNGLBINDFRAMEBUFFERPROC, glBindFramebuffer);
@@ -402,7 +403,11 @@ int main(int argc, char** argv) {
           for (int f=0;f<6;++f)
             glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X+f,0,GL_RGBA16F,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,white);
         } else if (i==2) glTexImage2D(target,0,GL_R32F,12,4,0,GL_RED,GL_FLOAT,z.data());
-        else glTexImage2D(target,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,i==1 ? sand : white);
+        else if (i==1) {
+          std::array<uint8_t,12*4*4> beach{};
+          for (unsigned j=0;j<beach.size();++j) beach[j]=sand[j%4];
+          glTexImage2D(target,0,GL_RGBA8,12,4,0,GL_RGBA,GL_UNSIGNED_BYTE,beach.data());
+        } else glTexImage2D(target,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,white);
       }
       glActiveTexture(GL_TEXTURE0);
       const uint8_t up[]={128,128,255,255};
@@ -469,6 +474,15 @@ int main(int argc, char** argv) {
           deep=std::max(deep,int(waves[44]));
         }
         require(peak-trough>42 && peak>deep+42,"Breaking surf should pulse only in shallow water");
+        // Identical RGB and depth. Only the model tag should suppress the wash.
+        glActiveTexture(GL_TEXTURE2);
+        const uint8_t hull[]={156,121,83,1},sand[]={156,121,83,255};
+        const auto dry=render(0);
+        glTexSubImage2D(GL_TEXTURE_2D,0,1,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,hull);
+        const auto wet=render(0);
+        require(wet[4]+30<dry[4] && wet[5]+15<dry[5] && wet[8]==dry[8],
+                "Water must shade submerged hulls without whitening them or hiding adjacent foam");
+        glTexSubImage2D(GL_TEXTURE_2D,0,1,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,sand);
         for (unsigned j=0;j<48;++j) ramp[j]=j%12<6 ? .502f : .83f;
         glActiveTexture(GL_TEXTURE3);
         glTexImage2D(GL_TEXTURE_2D,0,GL_R32F,12,4,0,GL_RED,GL_FLOAT,ramp.data());
@@ -636,6 +650,31 @@ int main(int argc, char** argv) {
       require(std::abs(blue-(x<256 ? 127 : 72))<=1,"Wrong lit or shadowed ground");
     }
     std::puts("PASS: projected light depth, cleared map and shadowed half of the grid.");
+    GLuint moving;
+    glGenTextures(1,&moving);
+    glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D,moving);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    view[11]=3;
+    bind(1,GL_UNIFORM_BUFFER,view,sizeof(view));
+    for (unsigned frame=0;frame<2;++frame) {
+      std::vector<float> dynamicDepth(512*512,1.f);
+      const unsigned left=32+128*frame;
+      for (unsigned i=0;i<dynamicDepth.size();++i)
+        if ((i%512>=left && i%512<left+64) || i%512>384) dynamicDepth[i]=.2f;
+      glTexImage2D(GL_TEXTURE_2D,0,GL_R32F,512,512,0,GL_RED,GL_FLOAT,dynamicDepth.data());
+      glClear(GL_COLOR_BUFFER_BIT);
+      glDrawElements(GL_TRIANGLES,GLsizei(indices.size()),GL_UNSIGNED_SHORT,nullptr);
+      glReadPixels(0,0,512,512,GL_RGBA,GL_UNSIGNED_BYTE,result.data());
+      require(glGetError()==GL_NO_ERROR,"Moving shadow readback");
+      for (unsigned x:{64u,192u,312u,410u}) {
+        const bool dark=x>=256 || (x>=left && x<left+64);
+        require(std::abs(int((result[512*256+x]>>16)&255)-(dark ? 72 : 127))<=1,
+                "Stale, missing or double-dark moving shadow");
+      }
+    }
+    std::puts("PASS: moving shadow follows a caster, clears its old position and preserves scenery.");
   } else if (std::string(argv[3])=="--infantry" || std::string(argv[3])=="--team") {
     const bool infantry=std::string(argv[3])=="--infantry";
     glGenTextures(2,textures);

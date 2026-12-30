@@ -8,7 +8,9 @@ I finally got Red Alert 3 running on my Switch! I used GPT-6.3 Astra with extra-
 
 **I reached Vladivostok on Switch.** I finished the first two Soviet missions and started building a base on the island in mission 3. The cutscene after mission 2 played in sync in my 0.26.2 test. The tutorials are playable, the commander video appears beside the minimap, and the cages around Natasha and the War Bears are visible. I haven't finished testing mission 3 or the rest of the campaign.
 
-The main branch builds **0.26.5** for testing in Vladivostok. It reuses unchanged model vertices on the GPU, speeds up shader rebinding and constant writes, and keeps the previous shadow resolution. Water can now reflect nearby scenery when the game's reflection texture has empty pixels. Both the appearance and the performance of this build still need checking on Switch.
+The main branch builds **0.26.6**. It redraws moving shadows every frame on a separate 512×512 map while reusing the 1024×1024 scenery map. It also shades submerged vehicle pixels separately from the beach, reduces repeated checks of stable texture data and respects an active handheld clock profile. The changes passed desktop rendering tests. They still need a Switch gameplay test.
+
+On [0.26.5](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/9556e11233462aff981159fb3c9e3eea33f52e68729b6b80bdee52c265b3212f), I could see water reflections in handheld mode. Shadows trailed moving vehicles and a small Japanese submarine turned white in the water.
 
 On [0.26.4](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/0974c08e78bb9c56ac0ab36e509f733619c946cd153d7d4ef0d878a8beb2d8b5), fog of war darkened the map correctly. I still couldn't see reflections, even though the renderer supplied a reflection texture for 12,352 of 12,960 water draws in the measured intervals.
 
@@ -18,6 +20,10 @@ On [0.26.3](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/c672613f
 
 | Scene | Average FPS | Sample |
 | --- | ---: | ---: |
+| Vladivostok, 0.26.5, second handheld run | 23.08 | 9,900 gameplay frames, clocks changed mid-run |
+| Electrical attacks, same run | 22.33 | 840 frames after the change |
+| Vladivostok, 0.26.5, first handheld run | 20.78 | 8,160 gameplay frames |
+| Electrical attacks, first run | 17.64 | 1,680 frames |
 | Vladivostok, 0.26.4 | 21.78 | 3,240 gameplay frames |
 | Vladivostok with infantry, 0.26.4 | 21.60 | 3,000 frames within the same run |
 | Vladivostok with electrical bolts, 0.26.4 | 17.82 | 600 frames within the same run |
@@ -32,7 +38,9 @@ On [0.26.3](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/c672613f
 | Krasna-45, 0.26.0 | 28.55 | 4,680 gameplay frames |
 | Krasna-45, 0.25.0 | 24.90 | 11,760 gameplay frames |
 
-The 0.26.4 run had a median of 22.40 FPS over 54 intervals of 60 frames. None reached 29 FPS. In intervals with electrical bolts, frames that updated shadows averaged 71.63 ms and frames that reused them averaged 53.01 ms. The budget for 30 FPS is 33.33 ms. Infantry and bolt samples count intervals with at least one matching draw and can overlap. Each run covers different action, so the table alone can't measure the effect of a code change.
+In the second 0.26.5 run, sampled CPU and memory clocks changed from 1,020/1,331.2 MHz to 1,326/1,600 MHz. The GPU stayed at 460.8 MHz. These are observations from one console. Changing clocks is optional. Only one of 165 intervals of 60 frames reached 29 FPS. Frames that updated shadows averaged 56.06 ms and frames that reused them averaged 40.14 ms. The budget for 30 FPS is 33.33 ms.
+
+Infantry and electrical attack samples count intervals with at least one matching draw and can overlap. The battles differed between runs, so the table can't isolate the effect of clocks or code changes.
 
 This project builds on [Fishnoop/ra3-nx](https://github.com/Fishnoop/ra3-nx). It translates Xbox 360 PowerPC code to ARM64 ahead of time using ReXGlue and renders with deko3D. This fork adds its own renderer, settings overlay, Windows build tools and tests. Its version numbers are independent of upstream.
 

@@ -191,9 +191,35 @@ inline bool equalBytes(const std::byte* a,const std::byte* b,size_t size) {
   return !size || !std::memcmp(a,b,size);
 }
 
-// Cache only when the entire mapped base level still matches. Guest addresses
-// are recycled during loading. A matching address alone isn't a cache hit.
+// Large compressed world textures are expensive to scan in full each frame.
+// Require four consecutive matches, then check one quarter plus anchors.
+// An isolated edit away from the anchors is detected within four frames.
+// A gap, descriptor change or any other texture use restores full validation.
+struct MaterialScan {
+  uint32_t last=0;
+  unsigned stable=0;
+  bool matches(std::span<const std::byte> now,std::span<const std::byte> previous,uint32_t frame) {
+    if (now.size()!=previous.size()) { *this={}; return false; }
+    if (!frame || last+1!=frame || now.size()<65536) stable=0;
+    last=frame;
+    const auto same=[&](size_t offset,size_t length) {
+      return equalBytes(now.data()+offset,previous.data()+offset,length);
+    };
+    const auto n=now.size();
+    if (stable<4) {
+      const bool match=same(0,n);
+      stable=match ? stable+1 : 0;
+      return match;
+    }
+    const size_t begin=n*(frame%4)/4,end=n*(frame%4+1)/4;
+    if (same(0,128) && same(n/2,128) && same(n-128,128) && same(begin,end-begin)) return true;
+    stable=0;
+    return false;
+  }
+};
+
 struct Atlas {
+  MaterialScan scan;
   Fetch descriptor{};
   std::vector<std::byte> bytes;
   uint64_t used=0;
@@ -234,7 +260,7 @@ struct Atlas {
   }
 
   template<class Read>
-  bool prepare(Fetch tf,Read&& read,IndexedUpload& out,bool resident,bool native=false) {
+  bool prepare(Fetch tf,Read&& read,IndexedUpload& out,bool resident,bool native=false,uint32_t worldFrame=0) {
     tf=atlasKey(tf);
     out.width=tf.size_2d.width+1;
     out.height=tf.size_2d.height+1;
@@ -242,11 +268,12 @@ struct Atlas {
     if (!screen::baseLevel(tf,w,h) || h>2048 || w*h>2048*2048) return false;
     if (resident && !bytes.empty() && !std::memcmp(&tf,&descriptor,sizeof(tf))) {
       auto now=read(uint32_t(tf.base_address)<<12,bytes.size());
-      if (now.size()==bytes.size() && equalBytes(now.data(),bytes.data(),bytes.size())) {
+      if (scan.matches(now,bytes,native ? worldFrame : 0)) {
         out.rgba.clear();
         return true;
       }
     }
+    scan={};
     std::span<const std::byte> source;
     auto map=[&](uint32_t a,size_t n) {
       if (n<=16*1024*1024) source=read(a,n);

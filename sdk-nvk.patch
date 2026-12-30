@@ -2750,6 +2750,33 @@ diff -ruN b/src/ui/switch_keyboard.cpp n/src/ui/switch_keyboard.cpp
 +}
 +
 +}  // namespace rex::ui
+diff -ruN b/src/ui/switch_apm.cpp n/src/ui/switch_apm.cpp
+--- b/src/ui/switch_apm.cpp
++++ n/src/ui/switch_apm.cpp
+@@ -244,4 +244,9 @@
+
+   const u32 objetivo_gpu_hz = u32(mhz) * 1000000u;
++  // A profile selected before launch may already own GPU or memory.
++  if (gpu0 + kMargenHz >= objetivo_gpu_hz || emc0 > 1331200000u + kMargenHz) {
++    std::fprintf(stderr, "[RA3 clocks] keeping existing GPU and memory profile\n");
++    return;
++  }
+
+   /*
+@@ -330,4 +335,13 @@
+   }
+
++  // Only correct an unexpected rise while handheld startup settles.
++  // Later changes can come from docking or from the user's clock profile.
++  ApmPerformanceMode mode = ApmPerformanceMode_Invalid;
++  if (tic >= kTicsSeguidos || R_FAILED(apmGetPerformanceMode(&mode)) ||
++      mode != ApmPerformanceMode_Normal) {
++    g_rendido_emc.store(true, std::memory_order_relaxed);
++    std::fprintf(stderr, "[RA3 clocks] preserving external memory profile\n");
++    return;
++  }
+   /* It moved: the configuration raised it after we checked. */
+   const bool bajada = FijarMemoria(emc0);
 diff -ruN b/src/ui/switch_perf.cpp n/src/ui/switch_perf.cpp
 --- b/src/ui/switch_perf.cpp	2026-10-30 07:11:50.000000000 +0000
 +++ n/src/ui/switch_perf.cpp	2026-12-25 19:37:52.613724522 +0000

@@ -27,7 +27,7 @@ class IndexedOutput {
     unsigned count=0;
   };
   const WorldProgram* LookupWorld(const GenericVertex& vs);
-  void EndShadowFrame();
+  void EndShadowFrame(bool keep=false);
   bool Upload(LiveTexture& texture,std::span<const uint32_t> data,bool moviePlane=false);
   bool DrawLayer(uint32_t id,const frame::State& state,const IndexedUpload& src,
                  LiveTexture* atlas,LiveTexture* mask,bool first,const WorldProgram* program,

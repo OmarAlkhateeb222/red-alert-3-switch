@@ -113,4 +113,5 @@ __pycache__/
 !/ra3_nvk/src/gpu/shaders/shadow_solid.frag
 !/ra3_nvk/src/gpu/shaders/receive_shadow.glsl
 !/ra3_nvk/src/gpu/shaders/effect.frag
+!/ra3_nvk/src/gpu/shaders/beam.frag
 !/ra3_nvk/src/gpu/terrain_mesh.h

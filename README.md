@@ -1,23 +1,23 @@
 # Command & Conquer: Red Alert 3 on Nintendo Switch
 
-**Community port · 0.25.0 test build · Xbox 360 EN/ES · 720p**
+**Community port · 0.26.0 test build · Xbox 360 EN/ES · 720p**
 
 [Install](#installation) · [Build on Windows](BUILD.md) · [Known issues](#known-issues) · [Contribute](CONTRIBUTING.md) · [Credits](THIRD_PARTY.md)
 
 I finally got Red Alert 3 running on my Switch! I used GPT-6.3 Astra with extra-high reasoning to help build and debug this fork. It cost me a lot, lol. Watching the tanks roll across the tutorial map made it worth it.
 
-**Campaign update · 0.24.0** — I finished the first Soviet mission on my Switch! The commander video now appears beside the minimap. I noticed voices getting ahead of the picture in full-screen movies only.
+**Campaign update** — I finished the first Soviet mission on my Switch and played the second, Krasna-45. The commander video appears beside the minimap. In my 0.25.0 playtest, full-screen dialogue stayed in sync.
 
-The handheld run averaged **21.75 FPS** across 9,900 gameplay frames at 1280×720. The renderer submitted 1,307 commander video draws with no rejected draws in those intervals. Earlier gameplay reached about 25–30 FPS in lighter scenes. Performance varies by map, camera position and army size.
+The main gameplay stretch in that second mission averaged **24.90 FPS** at 1280×720 across 11,760 frames. Only 11 of 196 complete 60-frame intervals reached 29 FPS. Earlier play reached 25–30 FPS in lighter scenes. Performance varies by map, camera position and army size.
 
-**What to test in 0.25.0**
+**What to test in 0.26.0**
 
-- Watch a full-screen conversation for at least 30 seconds. The player now skips redundant frame copies and lets the decoder continue while the GPU finishes the picture. Audio timing is unchanged.
-- Select a soldier or tank and then deselect it. The renderer uses the game's selection masks to draw a yellow edge around the model before drawing the HUD.
-- Rotate the camera over the coast. The water shader can now use the tiled sky reflection map seen in the Soviet mission.
-- Compare fights at the same camera angle and army size. The renderer reuses unchanged meshes and refreshes default shadows every fourth frame under sustained load, returning to every third frame when performance recovers.
+- In the Krasna-45 briefing, watch the map move. It should stay inside the left panel and leave the objectives and co-commander text readable. The renderer now processes the game's UI stencil masks.
+- Fire a Tesla Trooper at an enemy and use Natasha's air strike. Look for an electrical arc and a targeting line. The renderer now uses the game's translated lightning, laser and line programs. Also check formation previews when ordering units to move.
+- Look for moving foam along shallow shores. This effect uses water depth and the foam texture already available to the Switch water shader.
+- Replay a fight at the same camera angle and army size. The CPU can prepare the next frame while the GPU finishes the current one. Texture comparisons still check every byte. Movie and audio timing are unchanged.
 
-These changes still need a Switch playtest. The performance figures above are from 0.24.0.
+These changes await a Switch playtest. The figures above describe the previous build.
 
 This project builds on [Fishnoop/ra3-nx](https://github.com/Fishnoop/ra3-nx). It translates Xbox 360 PowerPC code to ARM64 ahead of time using ReXGlue and renders with deko3D. This fork adds its own renderer, settings overlay, Windows build tools and tests. Its version numbers are independent of upstream.
 
@@ -66,10 +66,10 @@ Use the **packaged** `game/default.xex` from the local build. Replacing it with 
 ## Known issues
 
 - Frame rate sometimes drops during fights.
-- Full-screen dialogue can drift out of sync. The commander inset is working in the first Soviet mission.
+- The briefing map, weapon effects and formation previews need checking on hardware. Some effects still depend on offscreen passes the renderer skips.
 - Selection borders need checking across unit types and factions.
 - Some text colors are wrong or difficult to read.
-- Water and reflections are approximations. Full campaign completion and every map remain unverified.
+- Water, surf and reflections are approximations. Full campaign completion and every map remain unverified.
 
 ## For developers
 

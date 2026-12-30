@@ -17,9 +17,11 @@ constexpr uint64_t movieVertex=0xBEECAB170DC8D7A4ull;
 constexpr uint64_t gammaPixel=0xA485E7DB21092E79ull;
 
 inline bool candidate(const Registers& regs,xe::PrimitiveType type,uint32_t count,
-                      bool indexed,bool explicitMode,bool allowQuads=false,bool allowStrips=false) {
+                      bool indexed,bool explicitMode,bool allowQuads=false,bool allowStrips=false,bool allowLines=false) {
   const auto draw=regs.Get<reg::VGT_DRAW_INITIATOR>();
   const bool faces=(type==xe::PrimitiveType::kTriangleList && count%3==0) ||
+                   (allowLines && type==xe::PrimitiveType::kLineList && count%2==0) ||
+                   (allowLines && type==xe::PrimitiveType::kLineStrip && count>=2) ||
                    (allowStrips && type==xe::PrimitiveType::kTriangleStrip && count>=3) ||
                    (allowQuads && type==xe::PrimitiveType::kQuadList && count%4==0 && count/4<=65535/6);
   return !explicitMode && count && count<=65535 && faces && type==draw.prim_type &&
@@ -61,11 +63,11 @@ inline std::pair<unsigned,unsigned> indices16(const std::byte* src,std::span<uin
 // wrap at 24 bits, so a negative base may cancel an unsigned DMA index.
 template<class Declaration,class Read>
 bool geometry(const Registers& regs,const Declaration& decl,Read&& read,IndexedUpload& out,
-              bool allowQuads=false,bool copyPixelBank=true,bool allowStrips=false) {
+              bool allowQuads=false,bool copyPixelBank=true,bool allowStrips=false,bool allowLines=false) {
   using namespace rex::graphics;
   const auto draw=regs.Get<reg::VGT_DRAW_INITIATOR>();
   const unsigned count=draw.num_indices;
-  if (!candidate(regs,draw.prim_type,count,draw.source_select==xe::SourceSelect::kDMA,false,allowQuads,allowStrips)) return false;
+  if (!candidate(regs,draw.prim_type,count,draw.source_select==xe::SourceSelect::kDMA,false,allowQuads,allowStrips,allowLines)) return false;
   const auto dma=regs.Get<reg::VGT_DMA_SIZE>();
   const unsigned base=regs.Get<reg::VGT_INDX_OFFSET>().indx_offset;
   const unsigned step=draw.index_size==xe::IndexFormat::kInt16 ? 2 : 4;
@@ -93,7 +95,7 @@ bool geometry(const Registers& regs,const Declaration& decl,Read&& read,IndexedU
   const bool quads=draw.prim_type==xe::PrimitiveType::kQuadList;
   if (!quads) out.indices.resize(count);
   unsigned first=0xffffffu,last=0;
-  if (draw.prim_type==xe::PrimitiveType::kTriangleStrip && !ib.empty() &&
+  if ((draw.prim_type==xe::PrimitiveType::kTriangleStrip || draw.prim_type==xe::PrimitiveType::kLineStrip) && !ib.empty() &&
       regs.Get<reg::PA_SU_SC_MODE_CNTL>().multi_prim_ib_ena) {
     // Identify the reset before rebasing, and exclude it from the fetch span.
     const auto reset=regs.Get<reg::VGT_MULTI_PRIM_IB_RESET_INDX>().reset_indx;
@@ -165,17 +167,26 @@ inline Fetch atlasKey(Fetch tf) {
   return tf;
 }
 
-// Texture validation needs equality only. Reduce a whole cache line at
-// once on the Switch, including unaligned mappings and a short final row.
+// Guest texture addresses can be recycled. Keep exact byte comparisons,
+// but amortize the vector-to-scalar reduction over four cache lines.
 inline bool equalBytes(const std::byte* a,const std::byte* b,size_t size) {
 #if defined(__aarch64__)
-  for (;size>=64;size-=64,a+=64,b+=64) {
-    auto diff=[&](unsigned i) {
-      return veorq_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(a+i)),
-                      vld1q_u8(reinterpret_cast<const uint8_t*>(b+i)));
-    };
-    if (vmaxvq_u8(vorrq_u8(vorrq_u8(diff(0),diff(16)),vorrq_u8(diff(32),diff(48))))) return false;
+  auto diff=[&](unsigned i) {
+    return veorq_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(a+i)),
+                    vld1q_u8(reinterpret_cast<const uint8_t*>(b+i)));
+  };
+  auto line=[&](unsigned i) {
+    return vorrq_u8(vorrq_u8(diff(i),diff(i+16)),vorrq_u8(diff(i+32),diff(i+48)));
+  };
+  for (;size>=256;size-=256,a+=256,b+=256) {
+    if (size>512) {
+      __builtin_prefetch(a+512,0,0);
+      __builtin_prefetch(b+512,0,0);
+    }
+    auto lo=vorrq_u8(line(0),line(64)),hi=vorrq_u8(line(128),line(192));
+    if (vmaxvq_u8(vorrq_u8(lo,hi))) return false;
   }
+  for (;size>=64;size-=64,a+=64,b+=64) if (vmaxvq_u8(line(0))) return false;
 #endif
   return !size || !std::memcmp(a,b,size);
 }
@@ -243,13 +254,23 @@ struct Atlas {
     };
     auto level=tf;
     level.mip_max_level=0;
-    if (!native && tf.swizzle==XE_GPU_MAKE_TEXTURE_SWIZZLE(1,1,1,R) &&
+    using F=screen::Format;
+    if (!native && (tf.format==F::k_8 || tf.format==F::k_8_A || tf.format==F::k_8_B) &&
         !tf.num_format && !tf.exp_adjust && !tf.packed_mips) {
+      // Single-channel coverage, noise and visibility maps can route R
+      // to any combination of colour/alpha lanes. Reject absent channels.
+      uint32_t repeat=0,ones=0;
+      for (unsigned i=0;i<4;++i) {
+        const unsigned lane=(tf.swizzle>>(3*i))&7;
+        if (!lane) repeat|=1u<<(8*i);
+        else if (lane==5) ones|=255u<<(8*i);
+        else if (lane!=4) return false;
+      }
       auto coverage=screen::plane(tf,w,h,map);
       if (!coverage) return false;
       out.rgba.resize(w*h);
       for (unsigned y=0;y<h;++y) for (unsigned x=0;x<w;++x)
-        out.rgba[y*w+x]=0xffffffu|(coverage->sample(x,y)<<24);
+        out.rgba[y*w+x]=ones|repeat*coverage->sample(x,y);
       bytes.assign(source.begin(),source.end());
       descriptor=tf;
       return true;
@@ -263,7 +284,29 @@ struct Atlas {
   }
 };
 
-// A 720p color-only layer, independent of the strict standalone EDRAM
+// Render2D clips nested panels with colour-disabled geometry. Keep these
+// separate from world selection IDs, even when the HUD overlays a battle.
+inline void stencil(const Registers& regs,RasterOptions& r) {
+  const auto control=regs.Get<reg::RB_DEPTHCONTROL>();
+  r.uiStencil=control.stencil_enable;
+  r.stencilWrite=0;
+  if (!r.uiStencil) return;
+  const auto ref=regs.Get<reg::RB_STENCILREFMASK>();
+  r.stencilRef=ref.stencilref;
+  r.stencilRead=ref.stencilmask;
+  r.stencilWrite=ref.stencilwritemask;
+  r.stencilFunc=uint8_t(control.stencilfunc);
+  r.stencilFail=uint8_t(control.stencilfail);
+  r.stencilPass=uint8_t(control.stencilzpass);
+}
+
+// Plain clip shapes need no atlas at all. Preserve the original textured
+// pixel shader whenever an alpha comparison can cut holes in the shape.
+inline bool solidClip(const frame::State& s) {
+  return s.raster.uiStencil && !s.raster.writeMask && (!s.system[8] || s.system[9]==7.f);
+}
+
+// A 720p layer, independent of the strict standalone EDRAM
 // resolve path. Use the hardware viewport and clip the two scissor rectangles.
 inline std::optional<frame::State> state(const Registers& regs,unsigned width=screen::width,unsigned height=screen::height) {
   using namespace rex::graphics;
@@ -294,7 +337,7 @@ inline std::optional<frame::State> state(const Registers& regs,unsigned width=sc
   auto& sys=s.system;
   sys[0]=sx*regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE);
   sys[1]=sy*regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YSCALE);
-  // This layer has no depth attachment. Keep all UI vertices inside the clip interval.
+  // UI has no depth test. Keep all vertices inside the clip interval.
   sys[2]=0.f; sys[6]=.5f;
   sys[4]=sx*(regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XOFFSET)+adjust+(move ? offset.window_x_offset : 0))-1.f;
   sys[5]=sy*(regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_YOFFSET)+adjust+(move ? offset.window_y_offset : 0))+1.f;

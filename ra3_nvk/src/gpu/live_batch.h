@@ -21,18 +21,43 @@ class LiveBatch {
   // Descriptors have unique indices for the entire command list and are all
   // populated before submit. Never overwrite a slot until the queue retires it.
   static constexpr unsigned samplerOffset=Table::images*Table::count*sizeof(dk::ImageDescriptor);
-  static constexpr unsigned reserved=samplerOffset+Table::count*sizeof(dk::SamplerDescriptor);
+  static constexpr unsigned reserved=(samplerOffset+Table::samplers*sizeof(dk::SamplerDescriptor)+255u)&~255u;
   static_assert(samplerOffset%DK_SAMPLER_DESCRIPTOR_ALIGNMENT==0 && reserved%256==0);
   const dk::Image *color=nullptr,*depth=nullptr;
   dk::Device device{};
   dk::Queue queue{};
   dk::UniqueMemBlock commands,data;
   dk::UniqueCmdBuf cmd;
+  dk::UniqueMemBlock spareCommands,spareData;
+  dk::UniqueCmdBuf spareCmd;
+  dk::Fence frameDone{};
+  bool pending=false,triedSpare=false;
+  uint32_t overlaps=0;
   unsigned used=0,draws=0;
   uint32_t submissions=0;
   bool uiOnly=true;
 
   static uint32_t align(uint32_t n) { return (n+255u)&~255u; }
+  // Samplers are immutable within an arena. Images may wrap independently,
+  // particularly the beam noise texture and the clamped visibility mask.
+  static void samplers(dk::MemBlock storage) {
+    constexpr DkWrapMode wrap[]={DkWrapMode_ClampToEdge,DkWrapMode_Repeat,DkWrapMode_MirroredRepeat};
+    auto* base=static_cast<uint8_t*>(storage.getCpuAddr())+samplerOffset;
+    for (unsigned i=0;i<Table::samplers;++i) {
+      dk::SamplerDescriptor sampler{};
+      const auto filter=i==9 ? DkFilter_Nearest : DkFilter_Linear;
+      sampler.initialize(dk::Sampler{}.setFilter(filter,filter).setWrapMode(wrap[i%3],wrap[(i/3)%3]));
+      std::memcpy(base+i*sizeof(sampler),&sampler,sizeof(sampler));
+    }
+  }
+  static unsigned samplerIndex(const LiveTexture* tex) {
+    if (!tex) return 0;
+    auto axis=[](screen::xe::ClampMode mode) {
+      return mode==screen::xe::ClampMode::kRepeat ? 1u : mode==screen::xe::ClampMode::kMirroredRepeat ? 2u : 0u;
+    };
+    const auto& tf=tex->source.descriptor;
+    return axis(tf.clamp_x)+3*axis(tf.clamp_y);
+  }
   DkBufExtents put(const void* src,uint32_t size) {
     const unsigned offset=used;
     std::memcpy(static_cast<uint8_t*>(data.getCpuAddr())+offset,src,size);
@@ -95,13 +120,43 @@ class LiveBatch {
     data=dk::MemBlockMaker(d,capacity).create();
     commands=dk::MemBlockMaker(d,3*1024*1024).create();
     if (!data || !commands) return false;
+    samplers(data);
     cmd=dk::CmdBufMaker(d).create();
     return bool(cmd);
   }
   uint32_t batches() const { return submissions; }
+  uint32_t pipelined() const { return overlaps; }
+  bool retire() {
+    if (!pending) return true;
+    if (queue.isInErrorState() || frameDone.wait()!=DkResult_Success) return false;
+    pending=false;
+    return true;
+  }
+  // Only the CPU recording arena rotates. The next submission, texture
+  // retirement and display list reuse still wait for this frame's fence.
+  bool deferFrame() {
+    if (!cmd || draws || pending) return false;
+    if (!triedSpare) {
+      triedSpare=true;
+      spareCommands=dk::MemBlockMaker(device,commands.getSize()).create();
+      spareData=dk::MemBlockMaker(device,capacity).create();
+      if (spareCommands && spareData) spareCmd=dk::CmdBufMaker(device).create();
+      if (spareCmd) samplers(spareData);
+      else { spareData=nullptr; spareCommands=nullptr; }
+    }
+    if (!spareCmd) return false;
+    queue.signalFence(frameDone,true);
+    pending=true;
+    std::swap(cmd,spareCmd);
+    std::swap(commands,spareCommands);
+    std::swap(data,spareData);
+    ++overlaps;
+    return true;
+  }
   // A full-screen movie replaces the offscreen UI. Drop only an unfinished
   // UI list. Uploads, depth draws and scene copies must still be submitted.
   bool beforeMovie() {
+    if (!retire()) return false;
     if (!draws || !uiOnly) return flush();
     cmd.clear();
     used=draws=0;
@@ -109,8 +164,9 @@ class LiveBatch {
     return true;
   }
   // When presenting, the caller appends the display pass on the same queue
-  // and waits before any command, descriptor or upload storage is reused.
+  // and either waits or fences the entire recording arena before reuse.
   bool flush(bool wait=true) {
+    if (!retire()) return false;
     if (!draws) return true;
     cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image);
     queue.submitCommands(cmd.finishList());
@@ -129,12 +185,9 @@ class LiveBatch {
     const auto colors=put(selection.palette.data(),sizeof(selection.palette));
     dk::ImageDescriptor ids{};
     ids.initialize(dk::ImageView(z).setDsSource(DkDsSource_Stencil));
-    dk::SamplerDescriptor sampler{};
-    sampler.initialize(dk::Sampler{}.setFilter(DkFilter_Nearest,DkFilter_Nearest));
     auto* base=static_cast<uint8_t*>(data.getCpuAddr());
     const auto imageIndex=draws*Table::images;
     std::memcpy(base+imageIndex*sizeof(ids),&ids,sizeof(ids));
-    std::memcpy(base+samplerOffset+draws*sizeof(sampler),&sampler,sizeof(sampler));
     dk::ImageView dst(target);
     cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image|DkInvalidateFlags_Descriptors);
     cmd.bindRenderTargets({&dst});
@@ -147,10 +200,10 @@ class LiveBatch {
     cmd.bindVtxAttribState(nullptr);
     cmd.bindVtxBufferState(nullptr);
     cmd.bindImageDescriptorSet(data.getGpuAddr(),Table::images*Table::count);
-    cmd.bindSamplerDescriptorSet(data.getGpuAddr()+samplerOffset,Table::count);
+    cmd.bindSamplerDescriptorSet(data.getGpuAddr()+samplerOffset,Table::samplers);
     cmd.bindShaders(DkStageFlag_GraphicsMask,{&vertex.shader,&pixel.shader});
     cmd.bindUniformBuffers(DkStage_Fragment,0,{colors});
-    cmd.bindTextures(DkStage_Fragment,0,{dkMakeTextureHandle(imageIndex,draws)});
+    cmd.bindTextures(DkStage_Fragment,0,{dkMakeTextureHandle(imageIndex,9)});
     cmd.draw(DkPrimitive_Triangles,3,1,0,0);
     color=depth=nullptr;
     ++draws;
@@ -224,7 +277,8 @@ class LiveBatch {
               const world::Declaration* decl,TranslatedDraw::Clear clear,
               const dk::ImageDescriptor* second=nullptr,
               std::span<const dk::ImageDescriptor* const> extra={},
-              std::span<const uint32_t> grid={},bool pixelBank=false) {
+              std::span<const uint32_t> grid={},bool pixelBank=false,
+              const LiveTexture* aux1=nullptr,const LiveTexture* aux2=nullptr) {
     if (!extra.empty() && (!second || (extra.size()!=1 && extra.size()!=3 && extra.size()!=4))) return false;
     auto* mesh=decl ? decl->cached : nullptr;
     const auto vertices=grid.empty() ? std::span<const uint32_t>(mesh ? mesh->packed : src.vertices) : grid;
@@ -237,11 +291,6 @@ class LiveBatch {
     if (decl || dst.depth) uiOnly=false;
     const auto imageSet=data.getGpuAddr(),samplerSet=imageSet+samplerOffset;
     if (tex) {
-      const auto& tf=tex->source.descriptor;
-      dk::SamplerDescriptor sampler{};
-      const auto wrapX=decl && tf.clamp_x==screen::xe::ClampMode::kRepeat ? DkWrapMode_Repeat : DkWrapMode_ClampToEdge;
-      const auto wrapY=decl && tf.clamp_y==screen::xe::ClampMode::kRepeat ? DkWrapMode_Repeat : DkWrapMode_ClampToEdge;
-      sampler.initialize(dk::Sampler{}.setFilter(DkFilter_Linear,DkFilter_Linear).setWrapMode(wrapX,wrapY));
       auto* base=static_cast<uint8_t*>(data.getCpuAddr());
       auto* images=base+draws*Table::images*sizeof(dk::ImageDescriptor);
       auto store=[&](size_t n,const dk::ImageDescriptor& view) {
@@ -250,7 +299,6 @@ class LiveBatch {
       store(0,tex->descriptor);
       if (second) store(1,*second);
       for (size_t i=0;i<extra.size();++i) store(2+i,*extra[i]);
-      std::memcpy(base+samplerOffset+draws*sizeof(sampler),&sampler,sizeof(sampler));
       tex->lastBatch=submissions;
     }
     const auto vertexBank=put(src.vertexConstants.data(),4096);
@@ -270,7 +318,9 @@ class LiveBatch {
     NativeVertices native{};
     const bool packed=decl && !decl->tileGrid;
     if (packed && !vertexLayout(*decl,draw.vertices.addr,native)) return false;
-    const Table table{draws,color==&dst.target && depth==dst.depth,tex!=nullptr,clear};
+    const auto primary=decl ? samplerIndex(tex) : 0u;
+    const Table table{draws,color==&dst.target && depth==dst.depth,tex!=nullptr,clear,
+                      {primary,aux1 ? samplerIndex(aux1) : primary,samplerIndex(aux2)}};
     if (!draw.submit(cmd,dst.vertex,dst.pixel,dst.target,dst.depth,packed ? &native : nullptr,&table)) return false;
     color=&dst.target;
     depth=dst.depth;

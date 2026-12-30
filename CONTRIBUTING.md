@@ -41,7 +41,10 @@ For the additional HUD, terrain and effects tests, use the same private work dir
 ```powershell
 $work = 'C:\RA3\work'
 python tests/check_screen_draw.py "$work\owner\startup\switch\games\en-es" --effects "$work\owner" --terrain-gpu
+python tests/renderer_coverage.py "$work\owner"
 ```
+
+The coverage check follows the effect catalog to the compiled pixel programs and vertex layouts. The EN/ES build has 89 effect files, 99 vertex programs sharing 98 layouts and 126 pixel programs. A complete catalog does not guarantee that every pass renders. Add `--log PATH_TO_RA3_SCENE_LOG` to identify skipped shader pairs recorded in 0.26.0 or later. The renderer records the first example for up to 128 pairs. Some entries describe depth or offscreen passes that the Switch renderer replaces. Check the viewport, color mask and rejection reason before routing a pass to the visible scene.
 
 To compare two private ARM64 builds, install `unicorn` and `pyelftools` into your Python environment. Run `python tests/check_movie_jobs.py OLD.elf NEW.elf C:\RA3\work\sd\switch\ra3-first-boot\game\default.xex`. This compares memory and register output across 560 synthetic jobs, including misaligned buffers and unusual strides. Instruction counts are specific to those fixtures.
 
@@ -53,6 +56,9 @@ Open an [issue](https://github.com/OmarAlkhateeb222/red-alert-3-switch/issues) w
 - **Missing commander video** · Include the mission and dialogue cue, and whether the voice plays. Compare the `insets` and `inset_miss` counts for that segment. They count submitted and rejected small video draws. A submission alone cannot verify what was visible on the screen.
 - **Full-screen dialogue** · Note when sync starts drifting and which comes first. Run `python tests/scene_perf.py --movies PATH_TO_LOG` on a 0.25.0 or newer log to measure changes in displayed images. Static shots and repeated frames can lower this count. The log cannot measure lip sync directly.
 - **Selection and water** · The gameplay summary counts marked model draws, highlight tests, outline passes and sky textures supplied to water draws. Include the map, unit type and whether the outline disappears after deselection.
+- **Weapon effects** · In 0.26.0, `bolts`, `lasers` and `lines` count submitted draws. `beam_fallback` counts submissions missing an auxiliary texture. `beam_miss` counts rejected beam draws. Include which unit fired and what appeared.
+- **Briefing** · Check the map as it pans and after switching panels. Look for changes in `clip_writes` and `clip_tests` in the raw log because the gameplay summary excludes briefings. UI clipping uses a separate stencil buffer from world selection.
+- **Frame timing** · `pipelined` counts frames using the second recording buffer. The renderer can fall back to serial submission if the extra 19 MiB allocation fails. Compare the same mission, camera and scene settings.
 - **Text colors** · Identify the menu, faction and exact text affected. Mention whether the text remains readable.
 - **Intro playback** · Let the opening movie run for 30 seconds and stay at the menu for a few seconds. The local `ra3-intro.log` records changed images and submissions for up to 90 seconds. Still images may legitimately repeat.
 

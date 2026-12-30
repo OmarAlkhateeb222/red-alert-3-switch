@@ -9,6 +9,7 @@ PACING = ("max_us", "ge50", "ge100", "light_n", "light_us", "other_n", "other_us
 COAST = ("water", "fallback", "tracks")
 RENDER = ("grid_hits", "insets", "inset_miss", "gamma")
 DETAIL = ("marks", "highlight_tests", "outlines", "sky", "mesh_hits")
+EFFECTS = ("bolts", "lasers", "lines", "beam_fallback", "beam_miss", "clip_writes", "clip_tests", "pipelined")
 
 
 def movies(lines):
@@ -91,10 +92,9 @@ def intervals(lines):
                         coast = {k: current[k]-previous[k] for k in COAST}
                         if coast["fallback"] <= coast["water"]:
                             delta.update(coast)
-                    if all(k in previous and k in current and current[k]>=previous[k] for k in RENDER):
-                        delta.update((k, current[k]-previous[k]) for k in RENDER)
-                    if all(k in previous and k in current and current[k]>=previous[k] for k in DETAIL):
-                        delta.update((k, current[k]-previous[k]) for k in DETAIL)
+                    for group in (RENDER, DETAIL, EFFECTS):
+                        if all(k in previous and k in current and current[k]>=previous[k] for k in group):
+                            delta.update((k, current[k]-previous[k]) for k in group)
                     yield mode, current["ms"], delta
             previous, current = current, None
 
@@ -124,14 +124,11 @@ def summarize(path, segments=False):
         if coast:
             print(f"    draws in {len(coast)} intervals  water={sum(d['water'] for d in coast)}  "
                   f"of which fallback={sum(d['fallback'] for d in coast)}  tracks={sum(d['tracks'] for d in coast)}")
-        rendered = [d for _, d in samples if "grid_hits" in d]
-        if rendered:
-            print(f"    in {len(rendered)} intervals  " +
-                  "  ".join(f"{k}={sum(d[k] for d in rendered)}" for k in RENDER))
-        detail = [d for _, d in samples if "mesh_hits" in d]
-        if detail:
-            print(f"    in {len(detail)} intervals  " +
-                  "  ".join(f"{k}={sum(d[k] for d in detail)}" for k in DETAIL))
+        for group in (RENDER, DETAIL, EFFECTS):
+            subset = [d for _, d in samples if group[0] in d]
+            if subset:
+                print(f"    in {len(subset)} intervals  " +
+                      "  ".join(f"{k}={sum(d[k] for d in subset)}" for k in group))
         timed = [d for _, d in samples if "max_us" in d]
         if timed:
             total = {k: sum(d[k] for d in timed) for k in PACING}

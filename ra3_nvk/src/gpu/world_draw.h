@@ -10,7 +10,7 @@ namespace xe=rex::graphics::xenos;
 namespace reg=rex::graphics::reg;
 using screen::Registers;
 constexpr unsigned shadowSize=1024;
-enum class Pass { Surface, Ground, Detail, Shadow, Infantry, Team, Water, Tracks, Sprite, Trail, Flash, Particle, Distort, Count };
+enum class Pass { Surface, Ground, Detail, Shadow, Infantry, Team, Water, Tracks, Sprite, Trail, Flash, Particle, Distort, Beam, Direct };
 constexpr uint64_t tracksVertex=0x8B85C82194E92CDFull;
 constexpr uint64_t spritePixel=0x1E377F6A4E930920ull;
 constexpr uint64_t oceanPixel=0x2A319919875061EDull;
@@ -54,25 +54,52 @@ struct Material {
   uint8_t texture;
   Pass pass;
   bool cutout=false;
+  uint8_t textures=1;
   bool terrain() const { return pass==Pass::Ground || pass==Pass::Detail; }
   bool overlay() const { return pass==Pass::Detail; }
   bool shadow() const { return pass==Pass::Shadow; }
   bool solidShadow() const { return shadow() && !cutout; }
   bool effect() const { return pass>=Pass::Tracks; }
   bool water() const { return pass==Pass::Water; }
-  bool strips() const { return water() || pass==Pass::Tracks; }
+  bool beam() const { return pass==Pass::Beam; }
+  bool translated() const { return beam() || pass==Pass::Direct; }
+  bool strips() const { return water() || pass==Pass::Tracks || translated(); }
 };
 inline std::optional<Material> material(uint64_t ps,uint64_t vs=0) {
   // Both track pixels are shared: one with particles, one with boot images.
   if (vs==tracksVertex && (ps==spritePixel || ps==screen::bootPixel))
     return Material{0,Pass::Tracks};
+  // Render2D shares its pixels with two world-space line layouts.
+  if ((vs==0x9C90A5FAA92689DBull || vs==0x8C64C13D175D02B3ull) &&
+      (ps==screen::bootPixel || ps==ui::gammaPixel)) return Material{0,Pass::Beam};
   switch (ps) {
+    // These effects take consecutive 2D textures and write scene colour.
+    // Depth exports and distortion-vector passes require different targets.
+    case 0x5CB8628928D47D07ull: return Material{0,Pass::Direct}; // InfantryFormationPreview
+    case 0xD8F6A1F0FA3793CBull: // ObjectsFormationPreview
+    case 0xBD4EA2D837F423A3ull: // Rain
+    case 0x4A53BB5E79D54007ull: // SwarmParticle
+    case 0x4D3EB12066FE2C71ull: return Material{0,Pass::Direct,false,2}; // GPUParticleXY
+    case 0x2D38D49761BDA89Bull: return Material{0,Pass::Direct,false,3}; // FXProtonCollider
+    case 0x544193BCDEFC8BD4ull: return Material{0,Pass::Beam};
+    case 0x46AF263D2218EAF7ull: // Lightning
+    case 0x155F139ECD1FF2A4ull: // FXLightning
+    case 0x1AF859DD4CB21CC1ull: case 0xD2C6E3AB3035ECE2ull: // LineRenderers
+    case 0x648E3B41D7083AF3ull: // ConnectionLine
+    case 0x3A537F7F19526043ull: return Material{0,Pass::Beam,false,2}; // FXBeamHit
+    case 0xC296A22E91A8FA03ull: case 0x463D0093FBE6DC8Eull: // Laser
+    case 0xFDB04BDA9791E827ull: case 0x6E30F1CF74416B19ull: // LaserAlpha
+    case 0xE254776EDA8ED657ull: return Material{0,Pass::Beam,false,3}; // Stream
     case oceanPixel: return Material{1,Pass::Water};
     case 0x610D2213ECA43CC1ull: return Material{1,Pass::Ground};
+    case 0x2EE1747267F9623Full:
+    case 0x0F53DF9BFC8FB2D9ull:
     case 0xB05A92D369E8BE80ull: return Material{1,Pass::Detail};
+    case 0xA0CDAD8AA3948378ull: // ObjectsGenericLightmap, base colour
     case 0x2C3E3B600FB91512ull:
     case 0xFEBF3A9B4291D94Full:
     case 0xC84EE9B5651ED8C3ull: return Material{3,Pass::Surface};
+    case 0x89708451F1CE3141ull: // ObjectsTesla uses t3 and the same t5.b team mask
     case 0xCE8C47BAA254DAA1ull:
     case 0x82E78FD6D37E0C68ull: return Material{3,Pass::Team};
     case 0x64AEFABEAAF90BFAull: return Material{1,Pass::Infantry};
@@ -92,6 +119,7 @@ inline std::optional<Material> material(uint64_t ps,uint64_t vs=0) {
     case 0xD414A046258A1347ull:
     case 0xD452CCD1D2A91999ull:
     case 0x7D73F19D30D3AADDull: return Material{0,Pass::Trail};
+    case 0x79B1EEFD15FD7D54ull:
     case 0x9FDF1AE15A14EDA0ull: return Material{0,Pass::Flash};
     case 0x43EF70E8FE9BD60Aull:
     case 0x91CCCE29DE8C7086ull: return Material{0,Pass::Particle};
@@ -232,12 +260,16 @@ inline std::optional<frame::State> camera(const Registers& regs,Pass pass=Pass::
   state->raster.depthWrite=!effect && (depth.z_write_enable ||
       (!depth.z_enable && pass!=Pass::Detail && state->raster.blend==RasterOptions::Blend::Replace));
   if (effect && !depth.z_enable) state->raster.depthFunc=7;
-  if (pass==Pass::Water || pass==Pass::Tracks) {
+  if (pass==Pass::Water || pass==Pass::Tracks || pass==Pass::Beam || pass==Pass::Direct) {
     const auto draw=regs.Get<reg::VGT_DRAW_INITIATOR>();
     auto& raster=state->raster;
-    raster.strip=draw.prim_type==xe::PrimitiveType::kTriangleStrip;
+    raster.lines=pass==Pass::Beam && (draw.prim_type==xe::PrimitiveType::kLineList ||
+                                      draw.prim_type==xe::PrimitiveType::kLineStrip);
+    raster.strip=draw.prim_type==xe::PrimitiveType::kTriangleStrip ||
+                 (raster.lines && draw.prim_type==xe::PrimitiveType::kLineStrip);
     raster.restart=raster.strip && mode.multi_prim_ib_ena && draw.source_select==xe::SourceSelect::kDMA;
     raster.cull=RasterOptions::Cull::None;
+    if (pass==Pass::Beam || pass==Pass::Direct) return state;
     // Test against the reconstructed scene depth, including for the game's
     // equal-only passes. Keep marks on the sand and behind other geometry.
     if (raster.depthFunc==7) raster.depthFunc=sys[2]<0.f ? 6 : 3;

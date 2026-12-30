@@ -77,6 +77,7 @@ bool DekoIndexedProcessor::SetupContext() {
   reportedSwapError=false;
   reportedDraw=reportedPresent=false;
   swaps=images=movies=seenCount=0;
+  skipped.clear();
   intro={};
   reports={};
   viewChanged=false;
@@ -84,6 +85,7 @@ bool DekoIndexedProcessor::SetupContext() {
   video.reset();
   repeats=padding=movieChanges=heldCopies=0;
   masked=details=0;
+  clipWrites=clipTests=0;
   rejectedGrids=0;
   light={};
   pacing={};
@@ -109,6 +111,7 @@ bool DekoIndexedProcessor::SetupContext() {
   lastTick=0;
   terrainDraws=modelDraws=worldFrames=shadowDraws=effects=0;
   waterDraws=waterFallbacks=trackDraws=0;
+  bolts=lasers=lines=beamFallbacks=beamMisses=0;
   marks=highlightTests=outlined=reflected=0;
   outlines={};
   pending.reset();
@@ -199,7 +202,8 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
       state->system[11]=pixelKey_==world::spritePixel ? 2.2f : 1.f;
     }
     if (!material->effect() && !material->terrain() && !ocean) native.cache=&meshes;
-    if (!ui::geometry(regs,native,read,src,material->effect() || ocean,false,material->strips())) return "mesh";
+    if (!ui::geometry(regs,native,read,src,material->effect() || ocean,material->translated(),
+                      material->strips(),material->beam())) return "mesh";
     if (material->terrain() || (ocean && light.reuse())) light.terrain(src.vertexConstants);
     if (native.tileGrid && !reportedGrid) {
       const auto c=[&](unsigned n,unsigned lane){return std::bit_cast<float>(src.vertexConstants[4*n+lane]);};
@@ -255,10 +259,15 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     // The texture times diffuse program never reads fragment constants.
     if (!ui::geometry(regs,*layout->declaration,read,src,false,pixelKey_!=screen::bootPixel)) return "vertices";
   }
-  // Some UI draws write only to stencil. A mask rectangle must never
-  // become a visible quad. Allow for streams that omit the mask entirely.
+  // Colour-disabled draws push and pop clip shapes in the Render2D stream.
+  if (!material) ui::stencil(regs,state->raster);
   if (state->raster.writeMask) haveWriteMask=true;
-  else if (!haveWriteMask) state->raster.writeMask=15;
+  else if (state->raster.uiStencil) {
+    if (!state->raster.stencilWrite || !(state->raster.stencilPass || state->raster.stencilFail)) {
+      ++masked;
+      return "masked";
+    }
+  } else if (!haveWriteMask) state->raster.writeMask=15;
   else if (!material) { ++masked; return "masked"; }
   // In particular, an opaque depth draw must not evict a color map by
   // fetching its unused t0. Keep both color and team mask pinned for the draw.
@@ -286,7 +295,7 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
       if (!material && tf.format==F::k_DXT4_5 && tf.swizzle==screen::xe::XE_GPU_TEXTURE_SWIZZLE_RGBA)
         padding+=ui::clearPadding(src.rgba);
       auto retire=[&](LiveTexture& entry) {
-        if (entry.storage && entry.lastBatch==output.Batches() && !output.Flush()) return false;
+        if (entry.storage && !output.RetireTexture(entry)) return false;
         entry.storage={};
         return true;
       };
@@ -319,7 +328,7 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
       tf.format=screen::Format::k_8;
       tf.size_2d.height=(i ? 144u : 288u)-1;
       if (plane.storage && plane.source.descriptor.dword_2!=tf.dword_2) {
-        if (plane.lastBatch==output.Batches() && !output.Flush()) return "hud-flush";
+        if (!output.RetireTexture(plane)) return "hud-flush";
         plane.storage={};
       }
       plane.source.descriptor=tf;
@@ -329,7 +338,7 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     mask=&insetTextures[1];
     sky=&insetTextures[2];
     uploads+=3;
-  } else if (!material || !material->solidShadow()) {
+  } else if (material ? !material->solidShadow() : !ui::solidClip(*state)) {
     slot=acquire(material ? material->texture : 0,nullptr);
     if (!slot && !(material && material->water())) return "atlas";
   }
@@ -339,6 +348,11 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   if (team && recolor) {
     mask=acquire(5,slot);
     if (!mask) ++maskMisses;
+  } else if (material && material->translated()) {
+    if (material->textures>=2) mask=acquire(1,slot);
+    if (material->textures==3 && mask) sky=acquire(2,slot,mask);
+    if (!material->beam() && ((material->textures>=2 && !mask) || (material->textures==3 && !sky)))
+      return "aux-texture";
   } else if (material && material->water() && slot) {
     mask=acquire(6,slot);
     sky=acquire(4,slot,mask);
@@ -389,9 +403,24 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   if (soldier) { ++infantry; haveInfantry=true; }
   if (recolor && (soldier || mask)) ++colored;
   haveUi=true;
+  if (state->raster.uiStencil) {
+    if (!state->raster.writeMask) ++clipWrites;
+    else ++clipTests;
+  }
   if (movie) { ++insetDraws; return "inset"; }
-  if (pixelKey_==ui::gammaPixel) ++gammaDraws;
+  if (!material && pixelKey_==ui::gammaPixel) ++gammaDraws;
   if (!material) return "ui";
+  if (material->beam()) {
+    ++effects;
+    if (pixelKey_==0x46AF263D2218EAF7ull || pixelKey_==0x155F139ECD1FF2A4ull) ++bolts;
+    else if (material->textures==3 && pixelKey_!=0xE254776EDA8ED657ull) ++lasers;
+    else ++lines;
+    if ((material->textures>=2 && !mask) || (material->textures==3 && !sky)) {
+      ++beamFallbacks;
+      return "beam-fallback";
+    }
+    return "beam";
+  }
   if (material->pass==world::Pass::Tracks) { ++trackDraws; return "tracks"; }
   if (material->water()) {
     haveWorld=true;
@@ -415,13 +444,28 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   return "model";
 }
 
+// Save one example per unhandled shader pair. No texture data or GPU
+// readbacks, and no extra SD writes between normal performance reports.
+void DekoIndexedProcessor::logSkip(const char* reason,unsigned primitive) {
+  if (!pixelKey_ || skipped.size()>=128 || reports.count>=world::Reports::limit ||
+      !skipped.insert({pixelKey_,vertexKey_}).second) return;
+  const auto& regs=*register_file_;
+  const auto window=regs.Get<screen::reg::PA_SC_WINDOW_SCISSOR_BR>();
+  char line[192];
+  const int n=std::snprintf(line,sizeof(line),
+      "[RA3 skip] ps=%016llx vs=%016llx result=%s primitive=%u window=%ux%u mask=%x\n",
+      (unsigned long long)pixelKey_,(unsigned long long)vertexKey_,reason,primitive,
+      unsigned(window.br_x),unsigned(window.br_y),regs.Get<screen::reg::RB_COLOR_MASK>().value&15u);
+  if (n>0 && size_t(n)<sizeof(line)) reports.pending.append(line,n);
+}
+
 bool DekoIndexedProcessor::CaptureScreen(rex::graphics::xenos::PrimitiveType primitive,
                                          uint32_t count,bool indexed,bool explicitMode) {
   if (!opened) return false;
   const auto& regs=*register_file_;
   const bool full=screen::candidate(regs,primitive,count,indexed,explicitMode);
   uint64_t vsKey=0;
-  if (pixelKey_==world::spritePixel || pixelKey_==screen::bootPixel) {
+  if (pixelKey_==world::spritePixel || pixelKey_==screen::bootPixel || pixelKey_==ui::gammaPixel) {
     const auto it=layouts.find(vertexKey_);
     if (it!=layouts.end() && it->second.words==vertexWords_) vsKey=it->second.declaration.vertexProgram;
     else if (const auto vs=GenericVertex::parse(vertexWords_)) vsKey=vs->key;
@@ -431,8 +475,13 @@ bool DekoIndexedProcessor::CaptureScreen(rex::graphics::xenos::PrimitiveType pri
   const bool smallMovie=pixelKey_==screen::videoPixel &&
                         regs.GetTextureFetch(0).size_2d.width+1u!=screen::width;
   const bool extended=strips || pixelKey_==world::spritePixel || smallMovie;
-  const bool triangles=ui::candidate(regs,primitive,count,indexed,explicitMode,extended,strips || smallMovie);
-  if (!full && !triangles && !strips) return false;
+  const bool beam=material && material->beam();
+  const bool triangles=ui::candidate(regs,primitive,count,indexed,explicitMode,extended,strips || smallMovie,beam);
+  if (!full && !triangles && !strips) {
+    if (regs.Get<screen::reg::RB_MODECONTROL>().edram_mode==screen::xe::EdramMode::kColorDepth)
+      logSkip("primitive",unsigned(primitive));
+    return false;
+  }
   if (triangles && !indexed && count==3 && pending.source==screen::Source::None &&
       outlines.color(regs,pixelKey_)) {
     ++highlightTests;
@@ -469,6 +518,10 @@ bool DekoIndexedProcessor::CaptureScreen(rex::graphics::xenos::PrimitiveType pri
     }
   } else if (strips) result=triangles ? "pending" : "primitive";
   else return false;
+  if (!captured && pending.source==screen::Source::None) {
+    if (beam) ++beamMisses;
+    logSkip(result,unsigned(primitive));
+  }
   if (!traceLayers && !strips) return captured;
   const auto tf=regs.GetTextureFetch(0);
   const auto signature=pixelKey_^std::rotl(vertexKey_,17)^(uint64_t(tf.dword_2)<<16)^
@@ -488,7 +541,12 @@ bool DekoIndexedProcessor::CaptureScreen(rex::graphics::xenos::PrimitiveType pri
                    unsigned(m->texture),t.dword_0,t.dword_1,t.dword_2,t.dword_3,t.dword_4,t.dword_5,
                    regs.Get<screen::reg::RB_DEPTHCONTROL>().value);
       if (strips) std::fprintf(stderr,"[RA3 %s] primitive=%u count=%u result=%s\n",
-          m->water() ? "water" : "tracks",unsigned(primitive),count,result);
+          m->water() ? "water" : beam ? "beam" : m->translated() ? "effect" : "tracks",unsigned(primitive),count,result);
+      if (beam) for (unsigned i=1;i<m->textures;++i) {
+        const auto aux=regs.GetTextureFetch(i);
+        std::fprintf(stderr,"[RA3 beam] t%u %ux%u fmt=%u swizzle=%x\n",i,aux.size_2d.width+1u,
+                     aux.size_2d.height+1u,unsigned(aux.format),unsigned(aux.swizzle));
+      }
     }
     if (triangles && pixelKey_!=screen::videoPixel) {
       using namespace rex::graphics;
@@ -589,7 +647,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
       else if (!haveWorld && (uiFrames==300 || uiFrames==800 || uiFrames==1200))
         output.SampleLayer("menu",uiFrames);
     }
-    ok=output.PresentUi();
+    ok=output.PresentUi(haveWorld);
     if (ok && !haveWorld && intro.menu()) saveIntro(intro);
     presentedWorld=ok && haveWorld;
     if (presentedWorld) ++worldFrames;
@@ -625,6 +683,8 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  "grid_hits=%u insets=%u inset_miss=%u gamma=%u marks=%u highlight_tests=%u outlines=%u sky=%u\n"
                  "[RA3 scene] frames=%u terrain=%u models=%u batches=%u padding=%u repeats=%u masked=%u details=%u bad_grid=%u effects=%u shadow=%u water=%u fallback=%u tracks=%u\n"
                  "[RA3 perf] uploads=%u lights=%u infantry=%u recolor=%u missing_masks=%u "
+                 "bolts=%u lasers=%u lines=%u beam_fallback=%u beam_miss=%u "
+                 "clip_writes=%u clip_tests=%u pipelined=%u "
                  "video=%u changes=%u held_copies_saved=%u busy=%u mesh_hits=%u "
                  "max_us=%llu ge50=%u ge100=%u light_n=%u light_us=%llu other_n=%u other_us=%llu\n",
                  uiFrames,uiDraws,cacheHits,uiMiss,(unsigned long long)(lastTick ? now-lastTick : 0),
@@ -632,6 +692,8 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  worldFrames,terrainDraws,modelDraws,output.Batches(),padding,repeats,masked,details,rejectedGrids,effects,shadowDraws,
                  waterDraws,waterFallbacks,trackDraws,
                  uploads,lightUpdates,infantry,colored,maskMisses,
+                 bolts,lasers,lines,beamFallbacks,beamMisses,
+                 clipWrites,clipTests,output.Pipelined(),
                  movies,movieChanges,heldCopies,unsigned(pacing.busy),meshes.hits,
                  (unsigned long long)w.longest,w.over50,w.over100,w.lights,(unsigned long long)w.lightUs,
                  w.others,(unsigned long long)w.otherUs);

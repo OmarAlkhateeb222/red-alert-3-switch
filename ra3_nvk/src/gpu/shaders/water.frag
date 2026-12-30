@@ -54,10 +54,19 @@ void main() {
     vec3 bent=texture(scene,refractUV).rgb;
     // Suppress distortion across foreground units or the skyline.
     seabed=mix(base,bent,1.-smoothstep(.10,.30,length(base-bent)));
-    vec2 f=texture(foamMap,foamUV.xy).rg*texture(foamMap,foamUV.zw).rg;
-    float froth=water.y>.5 ? dot(f*f,vec2(.5)) : .35+.22*swell.x;
-    float shore=1.-smoothstep(.5,9.+3.*swell.y,depth);
-    foam=shore*(.18+.70*smoothstep(.02,.42,froth))+.24*smoothstep(.34,.74,froth)*smoothstep(.1,.34,normal.x);
+    // Advance crests down the depth gradient, towards the sand. Derive
+    // their phase from the same world coordinates across all four patches.
+    if (depth<24.) {
+        vec2 f=textureLod(foamMap,foamUV.xy,0.).rg*textureLod(foamMap,foamUV.zw,0.).rg;
+        float froth=water.y>.5 ? dot(f,vec2(.5)) : .35+.22*swell.x;
+        float phase=depth*.0625+water.x*(20./6.2831853)+dot(swell,vec2(.054,.027))+.09*froth;
+        float front=fract(phase+.2)-.2;
+        float crest=smoothstep(-.09,0.,front)*(1.-smoothstep(0.,.15,front));
+        float wash=smoothstep(0.,.10,front)*(1.-smoothstep(.10,.51,front));
+        float shore=1.-smoothstep(1.,7.+1.5*swell.y,depth);
+        float surf=(.78*crest+.32*wash)*(1.-smoothstep(12.,24.,depth));
+        foam=mix(surf,.78+.14*crest,shore)*(.56+.44*smoothstep(.01,.92,froth));
+    }
     if (water.z>.5 && lightClip.w>1e-5) {
         vec3 q=lightClip.xyz/lightClip.w;
         if (all(greaterThanEqual(q,vec3(0.))) && all(lessThanEqual(q,vec3(1.))))

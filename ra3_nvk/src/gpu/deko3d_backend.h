@@ -5,6 +5,7 @@
 #include "screen_draw.h"
 #include "ui_draw.h"
 #include <map>
+#include <set>
 #include "../../switch/host/include/rex/ra3_overlay.h"
 
 namespace ra3::gpu {
@@ -22,8 +23,10 @@ class DekoIndexedProcessor final : public IndexedDrawProcessor {
   screen::IntroTiming intro;
   uint32_t repeats=0,padding=0,movieChanges=0,heldCopies=0;
   uint32_t masked=0,details=0;
+  uint32_t clipWrites=0,clipTests=0;
   uint32_t rejectedGrids=0,effects=0,shadowDraws=0;
   uint32_t waterDraws=0,waterFallbacks=0,trackDraws=0;
+  uint32_t bolts=0,lasers=0,lines=0,beamFallbacks=0,beamMisses=0;
   uint32_t uploads=0,lightUpdates=0,infantry=0,colored=0,maskMisses=0;
   world::LightHistory light;
   world::Outlines outlines;
@@ -50,6 +53,8 @@ class DekoIndexedProcessor final : public IndexedDrawProcessor {
   bool sampled=false,reportedGrid=false;
   std::array<LiveTexture,192> atlases{};
   std::array<uint64_t,256> seen{};
+  std::set<std::pair<uint64_t,uint64_t>> skipped;
+  void logSkip(const char* reason,unsigned primitive);
   uint32_t uiDraws=0,uiFrames=0,cacheHits=0,uiMiss=0;
   uint64_t lastTick=0;
   bool haveUi=false;

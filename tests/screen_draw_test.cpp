@@ -65,6 +65,17 @@ int main(int argc,char** argv) {
     assert(!padded.matches(topDown,4,2));
   }
   std::vector<uint8_t> data(5*1024*1024);
+  for (unsigned n:{0u,1u,63u,64u,127u,255u,256u,257u,511u,512u,1025u}) {
+    std::vector<std::byte> a(n+2),b(n+3);
+    auto same=[&]{return ra3::gpu::ui::equalBytes(a.data()+1,b.data()+2,n);};
+    b[n+2]=std::byte{1};
+    assert(same());
+    for (unsigned i=0;i<n;++i) {
+      b[i+2]=std::byte{128};
+      assert(!same());
+      b[i+2]=std::byte{0};
+    }
+  }
   auto read=[&](uint32_t a,size_t n)->std::span<const std::byte>{
     if (a>data.size() || n>data.size()-a) return {};
     return std::as_bytes(std::span(data).subspan(a,n));
@@ -328,6 +339,12 @@ int main(int argc,char** argv) {
     data[addr+2]=128;
     assert(cache.prepare(glyph,read,batch,true) && batch.rgba[1]==0x80ffffff);
     assert(!cache.prepare(glyph,[&](uint32_t a,size_t n){return read(a,n-1);},batch,true));
+    glyph.swizzle=XE_GPU_MAKE_TEXTURE_SWIZZLE(R,R,R,1);
+    assert(cache.prepare(glyph,read,batch,true) && batch.rgba[1]==0xff808080);
+    glyph.swizzle=XE_GPU_MAKE_TEXTURE_SWIZZLE(R,0,0,R);
+    assert(cache.prepare(glyph,read,batch,true) && batch.rgba[1]==0x80000080);
+    glyph.swizzle=XE_GPU_MAKE_TEXTURE_SWIZZLE(R,G,B,A);
+    assert(!cache.prepare(glyph,read,batch,true));
   }
   for (const auto& l:layouts) {
     auto tf=std::bit_cast<Fetch>(std::array<uint32_t,6>{l[0],addr|l[1],l[2],l[3],3,0xa00});
@@ -357,6 +374,36 @@ int main(int argc,char** argv) {
   assert(state && state->raster.writeMask==15);
   regs[XE_GPU_REG_RB_COLOR_MASK]=0;
   assert(ui::state(regs)->raster.writeMask==0);
+  // The scrolling briefing map writes a clip shape without writing colour,
+  // tests the nesting level, then pops it before drawing the next panel.
+  regs[XE_GPU_REG_RB_STENCILREFMASK]=0x000ff301;
+  regs[XE_GPU_REG_RB_DEPTHCONTROL]=1|(2<<8)|(3<<14);
+  auto clip=ui::state(regs)->raster;
+  ui::stencil(regs,clip);
+  assert(clip.uiStencil && !clip.writeMask && clip.stencilRef==1 &&
+         clip.stencilRead==0xf3 && clip.stencilWrite==15 && clip.stencilPass==3 && clip.stencilFunc==2);
+  auto shape=*state;
+  shape.raster=clip;
+  shape.system[8]=0;
+  assert(ui::solidClip(shape));
+  shape.system[8]=1;
+  shape.system[9]=6;
+  assert(!ui::solidClip(shape));
+  shape.system[9]=7;
+  assert(ui::solidClip(shape));
+  shape.raster.writeMask=7;
+  assert(!ui::solidClip(shape));
+  regs[XE_GPU_REG_RB_DEPTHCONTROL]=1|(2<<8);
+  regs[XE_GPU_REG_RB_STENCILREFMASK]=0x0000ff02;
+  ui::stencil(regs,clip);
+  assert(clip.uiStencil && !clip.stencilWrite && clip.stencilRef==2 && clip.stencilPass==0);
+  regs[XE_GPU_REG_RB_DEPTHCONTROL]=1|(2<<8)|(4<<14);
+  ui::stencil(regs,clip);
+  assert(clip.stencilPass==4);
+  regs[XE_GPU_REG_RB_DEPTHCONTROL]=0;
+  ui::stencil(regs,clip);
+  assert(!clip.uiStencil && !clip.stencilWrite);
+  std::puts("PASS: UI stencil push, clipped colour, pop and disabled state.");
   regs[XE_GPU_REG_RB_COLOR_MASK]=7;
   assert(ui::state(regs)->raster.writeMask==7);
   regs[XE_GPU_REG_RB_COLOR_MASK]=15;
@@ -390,6 +437,17 @@ int main(int argc,char** argv) {
   assert(batch.indices==std::vector<uint16_t>({0,1,2,3}));
   regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(2u<<16)|(2u<<6)|unsigned(P::kTriangleStrip);
   assert(!ui::geometry(regs,decl,read,batch,true,false,true));
+  for (auto prim:{P::kLineList,P::kLineStrip}) {
+    regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(2u<<16)|(2u<<6)|unsigned(prim);
+    assert(!ui::geometry(regs,decl,read,batch,true,true,true));
+    assert(ui::geometry(regs,decl,read,batch,true,true,true,true));
+    assert(batch.indices==std::vector<uint16_t>({0,1}));
+    auto state=world::camera(regs,world::Pass::Beam);
+    assert(state && state->raster.lines && state->raster.strip==(prim==P::kLineStrip));
+    assert(!state->raster.depthWrite && state->raster.cull==RasterOptions::Cull::None);
+    regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(3u<<16)|(2u<<6)|unsigned(prim);
+    assert(ui::geometry(regs,decl,read,batch,true,true,true,true)==(prim==P::kLineStrip));
+  }
   regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(65532u<<16)|unsigned(P::kTriangleList);
   assert(ui::candidate(regs,P::kTriangleList,65532,true,false,true,true));
   regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(6u<<16)|4u;
@@ -533,6 +591,31 @@ int main(int argc,char** argv) {
   assert(world::material(0xB05A92D369E8BE80ull)->overlay());
   using Blend=RasterOptions::Blend;
   assert(!world::material(bootPixel,ui::render2D));
+  assert(!world::material(ui::gammaPixel,ui::render2D));
+  for (auto ps:{0x5CB8628928D47D07ull,0xD8F6A1F0FA3793CBull,0xBD4EA2D837F423A3ull,
+                0x4A53BB5E79D54007ull,0x4D3EB12066FE2C71ull,0x2D38D49761BDA89Bull}) {
+    auto m=world::material(ps);
+    assert(m && m->translated() && !m->beam() && m->effect() && m->strips());
+  }
+  assert(world::material(0x2EE1747267F9623Full)->overlay());
+  assert(world::material(0x0F53DF9BFC8FB2D9ull)->overlay());
+  assert(world::material(0x89708451F1CE3141ull)->pass==world::Pass::Team);
+  assert(world::material(0x79B1EEFD15FD7D54ull)->pass==world::Pass::Flash);
+  for (auto ps:{0x46AF263D2218EAF7ull,0x155F139ECD1FF2A4ull,0x1AF859DD4CB21CC1ull,
+                0xD2C6E3AB3035ECE2ull,0x648E3B41D7083AF3ull,0x3A537F7F19526043ull}) {
+    auto m=world::material(ps);
+    assert(m && m->beam() && m->textures==2 && m->effect() && m->strips());
+  }
+  for (auto ps:{0xC296A22E91A8FA03ull,0x463D0093FBE6DC8Eull,0xFDB04BDA9791E827ull,0x6E30F1CF74416B19ull}) {
+    auto m=world::material(ps);
+    assert(m && m->beam() && m->textures==3);
+  }
+  for (auto vs:{0x9C90A5FAA92689DBull,0x8C64C13D175D02B3ull}) {
+    assert(world::material(bootPixel,vs)->beam());
+    assert(world::material(ui::gammaPixel,vs)->beam());
+  }
+  assert(!world::material(0xBBF2F9DA10FD0AA1ull));
+  std::puts("PASS: laser, lightning and line routing, including shared UI shaders.");
   assert(world::material(world::spritePixel)->pass==world::Pass::Sprite);
   for (uint64_t ps:{uint64_t(bootPixel),uint64_t(world::spritePixel)}) {
     const auto m=world::material(ps,world::tracksVertex);

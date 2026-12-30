@@ -23,6 +23,8 @@ if args.terrain_gpu and not args.effects:
     parser.error("--terrain-gpu requires --effects")
 traces={}
 combat={
+    "2ee1747267f9623f":"terrain_overlay", "0f53df9bfc8fb2d9":"terrain_overlay",
+    "89708451f1ce3141":"team", "79b1eefd15fd7d54":"flash",
     "43ef70e8fe9bd60a":"particle", "91ccce29de8c7086":"particle", "8e772f7fc93b15b6":"distort",
     "d414a046258a1347":"trail", "d452ccd1d2a91999":"trail", "7d73f19d30d3aadd":"trail",
     "9fdf1ae15a14eda0":"flash", "1e377f6a4e930920":"sprite",
@@ -44,7 +46,7 @@ if args.trace:
             live_pairs.add((draw[2].upper(),"tracks"))
         elif draw[3] in combat:
             live_pairs.add((draw[2].upper(),combat[draw[3]]))
-        elif draw[3]!="2a319919875061ed" and draw[4] not in ("mesh","terrain","model","layout"):
+        elif draw[3] not in ("2a319919875061ed","5cb8628928d47d07","d8f6a1f0fa3793cb") and draw[4] not in ("mesh","terrain","model","layout"):
             continue
         fetches=[]
         sizes=[0,0]
@@ -108,6 +110,49 @@ with TemporaryDirectory(dir="out") as temp:
         shaders=Path("ra3_nvk/src/gpu/shaders")
         subprocess.run([gpu,shaders/"present.vert",shaders/"outline.frag","--outline"],check=True,timeout=20)
         host=args.effects/"runtime-depth/host"
+        # Link the owner's actual translated vertex and pixel pairs. Exercise
+        # pixel output separately with controlled registers and sampler data.
+        translated_pairs={
+            "B0E29D0FA2B67EBC": ("5CB8628928D47D07",),
+            "A505123CC575A36D": ("D8F6A1F0FA3793CB",),
+            "237341B0A0649219": ("BD4EA2D837F423A3",),
+            "87FECA214EBF6347": ("4A53BB5E79D54007",),
+            "1640BA008688103D": ("4D3EB12066FE2C71",),
+            "B640E65D90A65574": ("A01AC1D671E15930",),  # separate depth export
+            "0B25B44EF0806AEB": ("2D38D49761BDA89B",),
+            "CDE9B748E0244A64": ("46AF263D2218EAF7",),
+            "6F3EECF1B7944930": ("155F139ECD1FF2A4",),
+            "C0C9ACE5CB08D493": ("C296A22E91A8FA03","463D0093FBE6DC8E"),
+            "156958292767A309": ("FDB04BDA9791E827","6E30F1CF74416B19"),
+            "2F14E33579A1DDF1": ("648E3B41D7083AF3",),
+            "0A0C002A31D0E616": ("3A537F7F19526043",),
+            "4BB0746F4F4943C0": ("E254776EDA8ED657",),
+            "9C90A5FAA92689DB": ("1AF859DD4CB21CC1","D2C6E3AB3035ECE2"),
+            "8C64C13D175D02B3": ("544193BCDEFC8BD4","A485E7DB21092E79","5782B410D6BC7335"),
+        }
+        for vs,programs in translated_pairs.items():
+            for ps in programs:
+                subprocess.run([gpu,host/f"shader_{vs}.gvert.glsl",host/f"shader_{ps}.frag.glsl","--link"],
+                               check=True,timeout=20,stdout=subprocess.DEVNULL)
+        for vs,ps in (("8D5DE92FF5278D72","terrain_overlay"),("CD065F57506D25CD","terrain_overlay"),
+                      ("D85C096D95238F1A","team"),("01DD9183C1EEACEB","flash")):
+            subprocess.run([gpu,host/f"shader_{vs}.gvert.glsl",fragments[ps],"--link"],
+                           check=True,timeout=20,stdout=subprocess.DEVNULL)
+        vertex.write_text("""#version 460
+layout(location=0) out vec4 a;
+layout(location=1) out vec4 b;
+layout(location=2) out vec4 c2;
+layout(location=3) out vec4 d;
+void main() {
+    vec2 p=vec2(gl_VertexID&1,gl_VertexID>>1);
+    gl_Position=vec4(p*vec2(1.5,.25)-vec2(.75,.125),0,1);
+    a=b=c2=d=vec4(.5,.5,.5,1.);
+}
+""")
+        for ps in ("46AF263D2218EAF7","155F139ECD1FF2A4","C296A22E91A8FA03","463D0093FBE6DC8E",
+                   "FDB04BDA9791E827","6E30F1CF74416B19",None):
+            subprocess.run([gpu,vertex,host/f"shader_{ps}.frag.glsl" if ps else fragments["beam"],"--beam"],
+                           check=True,timeout=20)
         for vs,ps,mode in (("BEECAB170DC8D7A4","0562B42EC70DC083","--inset"),
                            ("A09D15C344237F6B","A485E7DB21092E79","--tint")):
             subprocess.run([gpu,host/f"shader_{vs}.gvert.glsl",host/f"shader_{ps}.frag.glsl",mode],

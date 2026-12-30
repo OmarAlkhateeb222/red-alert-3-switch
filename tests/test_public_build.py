@@ -11,9 +11,20 @@ import build
 import check_public
 import movie_simd
 import scene_perf
+import renderer_coverage
 
 
 class PublicBuildTests(unittest.TestCase):
+    def test_skipped_pairs(self):
+        catalog={"ABC":{"second","first"}}
+        lines=["[RA3 skip] ps=abc vs=def result=pair primitive=4 window=1280x720 mask=f",
+               "[RA3 skip] ps=ddd vs=def result=aux-texture primitive=4 window=512x512 mask=0",
+               "[RA3 skip] ps=abc vs=def", "[RA3 perf] bolts=5"]
+        report=list(renderer_coverage.skipped(lines,catalog))
+        self.assertEqual(len(report),2)
+        self.assertIn("first, second  ABC  pair",report[0])
+        self.assertIn("unknown  DDD  aux-texture",report[1])
+
     def test_session_report_counts(self):
         def report(n):
             return [f"[RA3 layers] frames={n} interval_ms=2000 grid_hits={n*8} insets={n} inset_miss=2 gamma={n*2}",
@@ -24,6 +35,14 @@ class PublicBuildTests(unittest.TestCase):
         mode,ms,sample=rows[0]
         self.assertEqual((mode,ms),(0,2000))
         self.assertEqual([sample[k] for k in ("grid_hits","insets","inset_miss","gamma")],[480,60,0,120])
+        self.assertNotIn("bolts",sample)
+        def effects(n):
+            rows=report(n)
+            rows[-1]+="".join(f" {k}={n*i}" for i,k in enumerate(scene_perf.EFFECTS,1))
+            return rows
+        rows=list(scene_perf.intervals(effects(60)+effects(120)+report(180)))
+        self.assertEqual([rows[0][2][k] for k in scene_perf.EFFECTS],list(range(60,481,60)))
+        self.assertNotIn("bolts",rows[1][2])
 
     def test_movie_windows(self):
         def row(n,changes):

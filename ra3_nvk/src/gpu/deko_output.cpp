@@ -33,14 +33,18 @@ struct IndexedOutput::Context {
   dk::UniqueQueue queue;
   LiveBatch batch;
   std::map<uint64_t,WorldProgram> worldShaders;
-  std::array<Program,size_t(world::Pass::Count)> worldPixels;
-  Program solidShadow,waterDetail,waterCoast,waterSky,insetPixel,gammaPixel;
+  std::map<uint64_t,Program> effectShaders;
+  std::array<Program,size_t(world::Pass::Direct)> worldPixels;
+  Program solidShadow,waterDetail,waterCoast,waterSky,insetPixel,gammaPixel,clipPixel;
   Program outlineVertex,outlinePixel;
   bool outlineReady=false;
   dk::UniqueMemBlock sceneStorage,floorStorage;
   dk::Image scene,floor;
   dk::ImageDescriptor sceneView{},floorView{};
   bool snapshotReady=false,reportedOcean=false;
+  dk::UniqueMemBlock clipStorage;
+  dk::Image clip;
+  bool clipStarted=false;
   dk::UniqueMemBlock lightStorage,lightDepthStorage;
   dk::Image light,lightDepth;
   dk::ImageDescriptor lightView{};
@@ -61,7 +65,7 @@ struct IndexedOutput::Context {
     return true;
   }
   bool begin() {
-    if (!retireMovie()) return false;
+    if (!batch.retire() || !retireMovie()) return false;
     cmd.clear();
     cmd.addMemory(commands,0,commands.getSize());
     return true;
@@ -87,8 +91,8 @@ struct IndexedOutput::Context {
     if (!waterCoast.load(device,std::string(directory)+"water_coast.frag.dksh",1) ||
         !waterSky.load(device,std::string(directory)+"water_sky.frag.dksh",1)) return false;
     constexpr const char* passes[]={"surface","terrain","terrain_overlay","shadow","infantry","team","water","tracks","sprite",
-                                    "trail","flash","particle","distort"};
-    static_assert(std::size(passes)==size_t(world::Pass::Count));
+                                    "trail","flash","particle","distort","beam"};
+    static_assert(std::size(passes)==size_t(world::Pass::Direct));
     for (size_t i=0;i<std::size(passes);++i)
       if (!worldPixels[i].load(device,std::string(directory)+passes[i]+".frag.dksh",1)) return false;
     worldReady=true;
@@ -152,6 +156,16 @@ struct IndexedOutput::Context {
     lightView.initialize(dk::ImageView(light));
     return true;
   }
+  bool prepareClip() {
+    if (clipStorage) return true;
+    dk::ImageLayout layout;
+    dk::ImageLayoutMaker(device).setDimensions(width,height).setFormat(DkImageFormat_Z24S8)
+        .setFlags(DkImageFlags_UsageRender).initialize(layout);
+    clipStorage=dk::MemBlockMaker(device,Presentation::aligned(layout.getSize())).setFlags(imageFlags).create();
+    if (!clipStorage) return false;
+    clip.initialize(layout,clipStorage,0);
+    return true;
+  }
   bool clearDepth(float value) {
     if (!current || !depthStorage) return false;
     if (!begin()) return false;
@@ -170,8 +184,10 @@ struct IndexedOutput::Context {
     dk::ImageLayoutMaker(device).setDimensions(key.width,key.height).setFormat(DkImageFormat_Z24S8)
         .setFlags(DkImageFlags_UsageRender).initialize(layout);
     const uint32_t bytes=Presentation::aligned(layout.getSize());
-    if (!depthStorage || depthStorage.getSize()<bytes)
+    if (!depthStorage || depthStorage.getSize()<bytes) {
+      if (!batch.retire()) return false;
       depthStorage=dk::MemBlockMaker(device,bytes).setFlags(imageFlags).create();
+    }
     if (!depthStorage) return false;
     depth.initialize(layout,depthStorage,0);
     if (!inBatch && !clearDepth(1.f)) return false;
@@ -190,8 +206,10 @@ struct IndexedOutput::Context {
     dk::ImageLayout layout;
     dk::ImageLayoutMaker(device).setDimensions(key.width,key.height).setFormat(DkImageFormat_RGBA8_Unorm)
         .setFlags(DkImageFlags_UsageRender|DkImageFlags_Usage2DEngine).initialize(layout);
-    if (!render || render.getSize()<layout.getSize())
+    if (!render || render.getSize()<layout.getSize()) {
+      if (!batch.retire()) return false;
       render=dk::MemBlockMaker(device,Presentation::aligned(layout.getSize())).setFlags(imageFlags).create();
+    }
     if (!render) return false;
     target.initialize(layout,render,0);
     if (inBatch) {
@@ -277,6 +295,13 @@ bool IndexedOutput::Upload(LiveTexture& texture,std::span<const uint32_t> data,b
   return Healthy() && ctx->batch.open(ctx->device,ctx->queue) && ctx->batch.upload(texture,data,moviePlane);
 }
 uint32_t IndexedOutput::Batches() const { return ctx ? ctx->batch.batches() : 0; }
+uint32_t IndexedOutput::Pipelined() const { return ctx ? ctx->batch.pipelined() : 0; }
+bool IndexedOutput::RetireTexture(const LiveTexture& texture) {
+  if (!Healthy()) return false;
+  if (texture.lastBatch==Batches()) return Flush();
+  // Only the most recent submitted list can still reference this allocation.
+  return texture.lastBatch+1!=Batches() || ctx->batch.retire();
+}
 
 bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const IndexedUpload& src,
                               LiveTexture* atlas,LiveTexture* mask,bool first,const WorldProgram* program,
@@ -286,7 +311,7 @@ bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const Indexe
   if (!program && (!id || id>ctx->count || !ctx->programs[id-1].generic)) return false;
   using Clear=TranslatedDraw::Clear;
   if (program && material && material->shadow()) {
-    if (!declaration || (!ctx->lightReady && (!Flush() || !ctx->prepareLight()))) return false;
+    if (!declaration || (!ctx->lightReady && !ctx->prepareLight())) return false;
     const auto& pixel=material->solidShadow() ? ctx->solidShadow : ctx->worldPixels[size_t(material->pass)];
     if (!ctx->batch.submit(src,{program->vertex,pixel,ctx->light,
             world::shadowSize,world::shadowSize,state.system,state.raster,&ctx->lightDepth},
@@ -294,32 +319,68 @@ bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const Indexe
     ctx->lightReady=true;
     return true;
   }
-  if (!atlas && !(program && material && material->water())) return false;
+  const bool solidClip=!material && pixelKey!=screen::videoPixel && ui::solidClip(state);
+  if (!atlas && !solidClip && !(program && material && material->water())) return false;
   // A shadow pass writes its own attachments. On a stable main target,
   // the render-target transition barrier orders those writes before sampling.
   if (first && ((ctx->current!=state.target && !Flush()) || !ctx->select(state.target,true))) return false;
-  if (first) ctx->snapshotReady=false;
+  if (first) ctx->snapshotReady=ctx->clipStarted=false;
   if (!ctx->current) return false;
+  const dk::Image* uiDepth=nullptr;
+  auto uiClear=first ? Clear::Color : Clear::None;
+  if (!material && state.raster.uiStencil) {
+    if (!ctx->prepareClip()) return false;
+    uiDepth=&ctx->clip;
+    if (!ctx->clipStarted) uiClear=first ? Clear::ColorDepth : Clear::Depth;
+  }
+  auto submitted=[&](bool ok) {
+    if (ok && uiDepth) ctx->clipStarted=true;
+    return ok;
+  };
+  if (solidClip) {
+    if (!ctx->clipPixel.shader.isValid() &&
+        !ctx->clipPixel.load(ctx->device,std::string(directory)+"empty.frag.dksh",1)) return false;
+    const auto& vertex=program ? program->vertex : ctx->programs[id-1].vertex;
+    return submitted(ctx->batch.submit(src,{vertex,ctx->clipPixel,ctx->target,width,height,state.system,state.raster,uiDepth},
+                                       nullptr,nullptr,uiClear));
+  }
   if (program && !material) {
     const bool movie=pixelKey==screen::videoPixel;
     if (movie ? (!mask || !sky) : pixelKey!=ui::gammaPixel) return false;
     auto& pixel=movie ? ctx->insetPixel : ctx->gammaPixel;
     if (!pixel.shader.isValid() && !pixel.load(ctx->device,directory+ProgramPair::file(pixelKey,".frag"),1)) return false;
     const dk::ImageDescriptor* v=movie ? &sky->descriptor : nullptr;
-    return ctx->batch.submit(src,{program->vertex,pixel,ctx->target,width,height,state.system,state.raster},
-                             atlas,nullptr,first ? Clear::Color : Clear::None,movie ? &mask->descriptor : nullptr,
-                             std::span(&v,movie ? 1u : 0u),{},true);
+    return submitted(ctx->batch.submit(src,{program->vertex,pixel,ctx->target,width,height,state.system,state.raster,uiDepth},
+                             atlas,nullptr,uiClear,movie ? &mask->descriptor : nullptr,
+                             std::span(&v,movie ? 1u : 0u),{},true));
   }
   if (program) {
     const bool startDepth=!ctx->depthKey;
     if (!material || !declaration || (startDepth &&
         ((!first && !Flush()) || !ctx->selectDepth(*ctx->current,true)))) return false;
-    const auto* pixel=&ctx->worldPixels[size_t(material->pass)];
+    const auto* pixel=material->pass==world::Pass::Direct ? nullptr : &ctx->worldPixels[size_t(material->pass)];
     auto system=state.system;
     const dk::ImageDescriptor* second=nullptr;
     const dk::ImageDescriptor* extras[4]{};
     unsigned extraCount=0;
-    if (material->terrain()) {
+    if (material->translated()) {
+      // Use the packaged translation, including the game's noise map,
+      // opacity mask and separate pixel constants. Some maps reference
+      // unresolved auxiliary targets, so retain a diffuse-only path.
+      if ((material->textures<2 || mask) && (material->textures<3 || sky)) {
+        auto& shader=ctx->effectShaders[pixelKey];
+        if (!shader.shader.isValid() && !shader.load(ctx->device,directory+ProgramPair::file(pixelKey,".frag"),1))
+          return false;
+        pixel=&shader;
+        if (mask) second=&mask->descriptor;
+        if (sky) extras[extraCount++]=&sky->descriptor;
+      } else {
+        if (!material->beam()) return false;
+        system[11]=pixelKey==0x155F139ECD1FF2A4ull ? 1.f :
+                   pixelKey==0x46AF263D2218EAF7ull ? 2.f :
+                   pixelKey==0xFDB04BDA9791E827ull || pixelKey==0x6E30F1CF74416B19ull ? 3.f : 0.f;
+      }
+    } else if (material->terrain()) {
       system[11]=ctx->lightReady ? 1.f : 0.f;
       second=ctx->lightReady ? &ctx->lightView : &atlas->descriptor;
     } else if (material->water() && atlas) {
@@ -347,14 +408,15 @@ bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const Indexe
     const auto clear=first ? Clear::ColorDepth : startDepth ? Clear::Depth : Clear::None;
     const bool ok=ctx->batch.submit(src,{program->vertex,*pixel,ctx->target,
                               width,height,system,state.raster,&ctx->depth},atlas,declaration,clear,second,
-                              std::span(extras,extraCount),grid);
+                              std::span(extras,extraCount),grid,material->translated(),second ? mask : nullptr,
+                              material->translated() && extraCount ? sky : nullptr);
     if (!ok && startDepth) ctx->depthKey.reset();
     return ok;
   }
   const auto& p=ctx->programs[id-1];
   const auto& pixel=p.hasFast && !state.system[8] && ra3_setting_short_shaders() ? p.fast : p.pixel;
-  return ctx->batch.submit(src,{p.vertex,pixel,ctx->target,width,height,state.system,state.raster},
-                           atlas,nullptr,first ? Clear::Color : Clear::None,nullptr,{},{},pixelKey!=screen::bootPixel);
+  return submitted(ctx->batch.submit(src,{p.vertex,pixel,ctx->target,width,height,state.system,state.raster,uiDepth},
+                           atlas,nullptr,uiClear,nullptr,{},{},pixelKey!=screen::bootPixel));
 }
 
 bool IndexedOutput::Outline(const world::Outlines& selection) {
@@ -364,7 +426,7 @@ bool IndexedOutput::Outline(const world::Outlines& selection) {
          ctx->batch.outline(ctx->target,ctx->depth,ctx->outlineVertex,ctx->outlinePixel,selection);
 }
 
-bool IndexedOutput::PresentUi() {
+bool IndexedOutput::PresentUi(bool gameplay) {
   if (!Healthy()) return false;
   if (!ctx->current || ctx->current->width!=width || ctx->current->height!=height) {
     Flush();
@@ -372,13 +434,15 @@ bool IndexedOutput::PresentUi() {
   }
   const int slot=ctx->queue.acquireImage(ctx->chain);
   if (slot<0 || slot>=2) { Flush(); return false; }
-  // No CPU or allocator access to the live batch until waitIdle below.
+  // Retire the prior frame before reusing the display list. During play
+  // the CPU can then prepare the following frame in a spare arena.
   if (!ctx->batch.flush(false)) { ctx->queue.waitIdle(); return false; }
   if (!ctx->begin()) { ctx->queue.waitIdle(); return false; }
   ctx->presentation.draw(ctx->cmd,slot,ctx->target,ctx->buffers[slot]);
   ctx->queue.submitCommands(ctx->cmd.finishList());
+  const bool overlap=gameplay && ctx->batch.deferFrame();
   ctx->queue.presentImage(ctx->chain,slot);
-  ctx->queue.waitIdle();
+  if (!overlap) ctx->queue.waitIdle();
   return ctx->healthy();
 }
 

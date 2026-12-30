@@ -38,6 +38,7 @@ int main(int argc, char** argv) {
   require(argc==3 || (argc==4 && (std::string(argv[3])=="--link" || std::string(argv[3])=="--detail" ||
                                   std::string(argv[3])=="--ocean124" || std::string(argv[3])=="--ocean33" ||
                                   std::string(argv[3])=="--tracks" || std::string(argv[3])=="--outline" ||
+                                  std::string(argv[3])=="--beam" ||
                                   std::string(argv[3])=="--inset" || std::string(argv[3])=="--tint" ||
                                   std::string(argv[3])=="--native" || std::string(argv[3])=="--effect" ||
                                   std::string(argv[3])=="--caster" || std::string(argv[3])=="--solid" ||
@@ -98,6 +99,9 @@ int main(int argc, char** argv) {
   LOAD(PFNGLBLENDFUNCPROC, glBlendFunc);
   LOAD(PFNGLCLEARCOLORPROC, glClearColor);
   LOAD(PFNGLCLEARPROC, glClear);
+  LOAD(PFNGLCOLORMASKPROC, glColorMask);
+  LOAD(PFNGLSTENCILFUNCPROC, glStencilFunc);
+  LOAD(PFNGLSTENCILOPPROC, glStencilOp);
 #endif
 #undef LOAD
   std::printf("OpenGL: %s / %s\n", glGetString(GL_RENDERER), glGetString(GL_VERSION));
@@ -217,6 +221,73 @@ int main(int argc, char** argv) {
     }
     std::puts(movie ? "PASS: video geometry, UV orientation, three samplers, tint and HUD bounds."
                     : "PASS: gamma-corrected UI color, tint, alpha and HUD bounds.");
+    if (!movie) {
+      // Draw a large moving map behind a smaller left-hand opening. Use
+      // the translated UI shaders for the invisible shape and colour draws.
+      GLuint clip;
+      glGenTextures(1,&clip);
+      glBindTexture(GL_TEXTURE_2D,clip);
+      glTexImage2D(GL_TEXTURE_2D,0,GL_DEPTH24_STENCIL8,8,8,0,GL_DEPTH_STENCIL,GL_UNSIGNED_INT_24_8,nullptr);
+      glFramebufferTexture2D(GL_FRAMEBUFFER,GL_DEPTH_STENCIL_ATTACHMENT,GL_TEXTURE_2D,clip,0);
+      glBindTexture(GL_TEXTURE_2D,images[0]);
+      require(glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE,"Briefing target");
+      glEnable(GL_STENCIL_TEST);
+      glClearColor(0,0,1,1);
+      glClear(GL_COLOR_BUFFER_BIT|GL_STENCIL_BUFFER_BIT);
+      auto layer=[&](int x,int width,int level,GLenum op) {
+        const GLboolean visible=op==GL_KEEP;
+        glColorMask(visible,visible,visible,visible);
+        glStencilFunc(GL_EQUAL,level,255);
+        glStencilOp(GL_KEEP,GL_KEEP,op);
+        glViewport(x,1,width,6);
+        glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+      };
+      layer(1,3,0,GL_INCR);
+      layer(-1,10,1,GL_KEEP);
+      layer(1,3,1,GL_DECR);
+      layer(6,1,0,GL_KEEP);
+      glReadPixels(0,0,8,8,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+      for (int y=0;y<8;++y) for (int x=0;x<8;++x) {
+        const bool painted=y>=1 && y<7 && ((x>=1 && x<4) || x==6);
+        require(std::abs(int(pixels[y][x][2])-(painted ? 36 : 255))<=1,"Map crossed the objectives panel");
+      }
+      unsigned char refs[64]{};
+      glReadPixels(0,0,8,8,GL_STENCIL_INDEX,GL_UNSIGNED_BYTE,refs);
+      for (auto ref:refs) require(!ref,"Stale UI clip level");
+      require(!glGetError(),"Briefing readback");
+      std::puts("PASS: oversized briefing map, separate objectives and restored UI stencil.");
+    }
+  } else if (std::string(argv[3])=="--beam") {
+    float constants[1024]{},sys[64]{};
+    constants[44]=constants[45]=constants[46]=constants[47]=1;
+    constants[255*4]=constants[255*4+2]=1;
+    sys[11]=1;
+    bind(0,GL_UNIFORM_BUFFER,constants,sizeof(constants));
+    bind(1,GL_UNIFORM_BUFFER,sys,sizeof(sys));
+    for (int i=0;i<2;++i) glBindBufferBase(GL_UNIFORM_BUFFER,i,buffers[i]);
+    GLuint layers[3];
+    glGenTextures(3,layers);
+    for (int i=2;i>=0;--i) {
+      glActiveTexture(GL_TEXTURE0+i);
+      glBindTexture(GL_TEXTURE_2D,layers[i]);
+      glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+      const uint8_t texel[]={255,255,255,255};
+      glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,texel);
+    }
+    glViewport(0,0,16,16);
+    glClearColor(0,0,0,1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+    uint8_t result[256][4]{};
+    glReadPixels(0,0,16,16,GL_RGBA,GL_UNSIGNED_BYTE,result);
+    for (int y=0;y<16;++y) for (int x=0;x<16;++x) {
+      const auto* p=result[16*y+x];
+      const bool beam=x>=2 && x<14 && y>=7 && y<9;
+      require(beam ? p[0]+p[1]+p[2]>50 : !p[0] && !p[1] && !p[2],"Beam visibility and endpoints");
+    }
+    require(!glGetError(),"Beam readback");
+    std::printf("PASS: %s visible beam confined to its strip.\n",argv[2]);
   } else if (std::string(argv[3])=="--outline") {
     uint8_t ids[16*16]{};
     for (int y=4;y<12;++y) for (int x=4;x<12;++x) ids[y*16+x]=173;
@@ -355,6 +426,25 @@ int main(int argc, char** argv) {
         require(std::abs(first[i+3]-(coast ? 250 : 212))<=1,"Water coverage and transparency");
       if (coast) {
         require(first[4]>first[40]+45 && first[42]>first[40],"Shore and open sea should differ");
+        // Use a sloping beach. A moving breaker must brighten intermediate
+        // depths and recede again, without covering the deep end in foam.
+        glActiveTexture(GL_TEXTURE3);
+        std::array<float,48> ramp{};
+        for (unsigned j=0;j<48;++j) ramp[j]=.5f+float(j%12)*.005f;
+        glTexImage2D(GL_TEXTURE_2D,0,GL_R32F,12,4,0,GL_RED,GL_FLOAT,ramp.data());
+        glActiveTexture(GL_TEXTURE0);
+        int peak=0,trough=255,deep=0;
+        for (int j=0;j<32;++j) {
+          auto waves=render(j*.015f);
+          peak=std::max(peak,int(waves[16]));
+          trough=std::min(trough,int(waves[16]));
+          deep=std::max(deep,int(waves[44]));
+        }
+        require(peak-trough>42 && peak>deep+42,"Breaking surf should pulse only in shallow water");
+        for (unsigned j=0;j<48;++j) ramp[j]=j%12<6 ? .502f : .83f;
+        glActiveTexture(GL_TEXTURE3);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_R32F,12,4,0,GL_RED,GL_FLOAT,ramp.data());
+        glActiveTexture(GL_TEXTURE0);
         view[53]=0;
         require(first!=render(0),"Ocean foam was ignored");
         if (sky) {

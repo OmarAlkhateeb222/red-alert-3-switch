@@ -33,6 +33,7 @@ def generate(folder):
         dest = folder / (name + ".frag")
         dest.write_text(f"{version}\n#define {name.upper()}\n{body}")
         paths[name] = dest
+    paths["beam"] = SOURCE / "beam.frag"
     paths["water"] = SOURCE / "water.frag"
     version, body = paths["water"].read_text().split("\n", 1)
     for name in ("water_detail", "water_coast", "water_sky"):

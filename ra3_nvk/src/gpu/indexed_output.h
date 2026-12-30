@@ -37,7 +37,9 @@ class IndexedOutput {
   bool BeforeMovie();
   void SampleLayer(const char* layer,uint32_t frame);
   uint32_t Batches() const;
-  bool PresentUi();
+  bool RetireTexture(const LiveTexture& texture);
+  bool PresentUi(bool gameplay);
+  uint32_t Pipelined() const;
   bool Outline(const world::Outlines& selection);
   bool HasFast(uint32_t id) const;
   bool Draw(IndexedStream& stream,uint32_t id,const rex::graphics::RegisterFile& regs,const IndexedUpload& src);

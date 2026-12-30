@@ -18,9 +18,11 @@ struct TranslatedDraw {
   struct Table {
     static constexpr unsigned count=768;
     static constexpr unsigned images=6;
+    static constexpr unsigned samplers=10;
     unsigned slot;
     bool sameTarget,textured;
     Clear clear;
+    std::array<unsigned,3> sampler{};
   };
   DkBufExtents vertices, indices;
   std::array<DkBufExtents,2> uniforms; // c[256], Sys
@@ -37,8 +39,8 @@ struct TranslatedDraw {
               const Table* table=nullptr) const {
     const uint32_t attributes=fetch.size ? 3 : 2, stride=attributes*16;
     if (fetch.size && (fetch.size!=512 || fetch.addr%DK_UNIFORM_BUF_ALIGNMENT)) return false;
-    if (!width || !height || !vertices.size || (!native && vertices.size % stride) || indices.size<6 ||
-        indices.size % (raster.strip ? 2 : 6) ||
+    if (!width || !height || !vertices.size || (!native && vertices.size % stride) ||
+        indices.size<(raster.lines ? 4u : 6u) || indices.size % (raster.strip ? 2 : raster.lines ? 4 : 6) ||
         vertexConstants.size!=4096 || vertexConstants.addr%DK_UNIFORM_BUF_ALIGNMENT ||
         uniforms[0].size != 4096 || uniforms[1].size != 256 ||
         (uniforms[0].addr | uniforms[1].addr) % DK_UNIFORM_BUF_ALIGNMENT ||
@@ -66,7 +68,7 @@ struct TranslatedDraw {
       cmd.setViewports(0, {DkViewport{0,0,float(width),float(height),0,1}});
       if (table) {
         cmd.bindImageDescriptorSet(textureSet,Table::images*Table::count);
-        cmd.bindSamplerDescriptorSet(samplerSet,Table::count);
+        cmd.bindSamplerDescriptorSet(samplerSet,Table::samplers);
       }
     }
     // Clear once at the start of a pass, before applying per-draw clipping.
@@ -90,13 +92,17 @@ struct TranslatedDraw {
     cmd.bindRasterizerState(dk::RasterizerState{}.setCullMode(cull)
                             .setFrontFace(sc.clockwise ? DkFrontFace_CW : DkFrontFace_CCW));
     dk::DepthStencilState depthState{};
-    depthState.setDepthTestEnable(depth!=nullptr).setDepthWriteEnable(sc.depthWrite)
+    depthState.setDepthTestEnable(depth!=nullptr && !sc.uiStencil).setDepthWriteEnable(sc.depthWrite)
               .setDepthCompareOp(compare[sc.depthFunc]);
-    if (depth && sc.stencilWrite) {
-      depthState.setStencilTestEnable(true).setStencilFrontPassOp(DkStencilOp_Replace)
-                .setStencilBackPassOp(DkStencilOp_Replace).setStencilFrontCompareOp(DkCompareOp_Always)
-                .setStencilBackCompareOp(DkCompareOp_Always);
-      cmd.setStencil(DkFace_FrontAndBack,sc.stencilWrite,sc.stencilRef,255);
+    if (depth && (sc.uiStencil || sc.stencilWrite)) {
+      constexpr DkStencilOp ops[]={DkStencilOp_Keep,DkStencilOp_Zero,DkStencilOp_Replace,DkStencilOp_Incr,
+                                  DkStencilOp_Decr,DkStencilOp_Invert,DkStencilOp_IncrWrap,DkStencilOp_DecrWrap};
+      if (sc.stencilFail>=8 || sc.stencilPass>=8 || sc.stencilFunc>=8) return false;
+      depthState.setStencilTestEnable(true).setStencilFrontPassOp(ops[sc.stencilPass])
+                .setStencilBackPassOp(ops[sc.stencilPass]).setStencilFrontFailOp(ops[sc.stencilFail])
+                .setStencilBackFailOp(ops[sc.stencilFail]).setStencilFrontCompareOp(compare[sc.stencilFunc])
+                .setStencilBackCompareOp(compare[sc.stencilFunc]);
+      cmd.setStencil(DkFace_FrontAndBack,sc.stencilWrite,sc.stencilRef,sc.stencilRead);
     }
     cmd.bindDepthStencilState(depthState);
     cmd.bindColorWriteState(dk::ColorWriteState{}.setMask(0,sc.writeMask));
@@ -120,7 +126,9 @@ struct TranslatedDraw {
     cmd.bindUniformBuffers(DkStage_Fragment,0,uniforms);
     if (table && table->textured) {
       const auto i=table->slot;
-      const auto handle=[&](unsigned n){return dkMakeTextureHandle(Table::images*i+n,i);};
+      const auto handle=[&](unsigned n){
+        return dkMakeTextureHandle(Table::images*i+n,n<3 ? table->sampler[n] : 0u);
+      };
       if (textureCount==6) cmd.bindTextures(DkStage_Fragment,0,{handle(0),handle(1),handle(2),handle(3),handle(4),handle(5)});
       else if (textureCount==5) cmd.bindTextures(DkStage_Fragment,0,{handle(0),handle(1),handle(2),handle(3),handle(4)});
       else if (textureCount==3) cmd.bindTextures(DkStage_Fragment,0,{handle(0),handle(1),handle(2)});
@@ -150,7 +158,9 @@ struct TranslatedDraw {
     }
     cmd.bindIdxBuffer(DkIdxFormat_Uint16,indices.addr);
     if (sc.restart) cmd.setPrimitiveRestart(true,0xffffu);
-    cmd.drawIndexed(sc.strip ? DkPrimitive_TriangleStrip : DkPrimitive_Triangles,indices.size/2,1,0,0,0);
+    const auto type=sc.lines ? (sc.strip ? DkPrimitive_LineStrip : DkPrimitive_Lines)
+                             : (sc.strip ? DkPrimitive_TriangleStrip : DkPrimitive_Triangles);
+    cmd.drawIndexed(type,indices.size/2,1,0,0,0);
     if (sc.restart) cmd.setPrimitiveRestart(false,0);
     return true;
   }

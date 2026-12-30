@@ -330,6 +330,7 @@ uint32_t IndexedOutput::Pipelined() const { return ctx ? ctx->batch.pipelined() 
 uint32_t IndexedOutput::Splits() const { return ctx ? ctx->batch.splitCount() : 0; }
 uint32_t IndexedOutput::KeptImages() const { return ctx ? ctx->batch.keptCount() : 0; }
 uint32_t IndexedOutput::ReusedStates() const { return ctx ? ctx->batch.reuseCount() : 0; }
+uint32_t IndexedOutput::ReusedImages() const { return ctx ? ctx->batch.imageReuses() : 0; }
 bool IndexedOutput::RetireTexture(LiveTexture& texture) {
   return Healthy() && ctx->batch.retireTexture(texture);
 }

@@ -43,6 +43,7 @@ class IndexedOutput {
   uint32_t Splits() const;
   uint32_t KeptImages() const;
   uint32_t ReusedStates() const;
+  uint32_t ReusedImages() const;
   bool PresentUi(bool gameplay);
   uint32_t Pipelined() const;
   bool Outline(const world::Outlines& selection,const world::Visibility& fog,LiveTexture* shroud);

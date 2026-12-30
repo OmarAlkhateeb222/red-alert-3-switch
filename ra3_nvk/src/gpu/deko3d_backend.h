@@ -31,6 +31,8 @@ class DekoIndexedProcessor final : public IndexedDrawProcessor {
   uint32_t uploads=0,lightUpdates=0,infantry=0,colored=0,maskMisses=0;
   world::LightHistory light;
   uint32_t movingCasters=0,movingFrames=0,hullDraws=0;
+  uint32_t samplerReuses=0;
+  uint64_t directBytes=0;
   bool movingDrawn=false;
   world::Outlines outlines;
   world::WaterView mirror,wakes;

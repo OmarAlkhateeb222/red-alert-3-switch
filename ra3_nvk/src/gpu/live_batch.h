@@ -1,5 +1,6 @@
 #pragma once
 #include "indexed_stream.h"
+#include "image_pool.h"
 #include "world_draw.h"
 
 namespace ra3::gpu {
@@ -8,6 +9,7 @@ namespace ra3::gpu {
 struct LiveTexture {
   ui::Atlas source;
   uint32_t checked=0,lastBatch=~0u;
+  bool cleaned=false;
   dk::UniqueMemBlock storage;
   dk::ImageDescriptor descriptor{};
   size_t cost() {
@@ -36,12 +38,18 @@ class LiveBatch {
   dk::Fence frameDone{};
   bool pending=false,triedSpare=false;
   uint32_t overlaps=0,splits=0,heldImages=0,reusedStates=0;
+  ImagePool<dk::UniqueMemBlock> spareImages;
+  uint32_t reusedImages=0;
   // Replacing a texture need not stall every draw that already sampled it.
   // The two lists track exactly the same lifetime as their recording arenas.
   struct Retained {
     std::vector<dk::UniqueMemBlock> images;
     unsigned bytes=0;
     void clear() { images.clear(); bytes=0; }
+    void recycle(ImagePool<dk::UniqueMemBlock>& pool) {
+      for (auto& image:images) pool.release(image);
+      clear();
+    }
     bool keep(dk::UniqueMemBlock& image) {
       if (images.size()>=64 || image.getSize()>8*1024*1024-bytes) return false;
       bytes+=image.getSize();
@@ -149,11 +157,12 @@ class LiveBatch {
   uint32_t splitCount() const { return splits; }
   uint32_t keptCount() const { return heldImages; }
   uint32_t reuseCount() const { return reusedStates; }
+  uint32_t imageReuses() const { return reusedImages; }
   bool retire() {
     if (!pending) return true;
     if (queue.isInErrorState() || frameDone.wait()!=DkResult_Success) return false;
     pending=false;
-    submitted.clear();
+    submitted.recycle(spareImages);
     return true;
   }
   bool retireTexture(LiveTexture& tex) {
@@ -222,7 +231,8 @@ class LiveBatch {
     queue.submitCommands(cmd.finishList());
     if (wait) {
       queue.waitIdle();
-      recorded.clear();
+      if (queue.isInErrorState()) return false;
+      recorded.recycle(spareImages);
     }
     ++submissions;
     draws=used=0;
@@ -318,9 +328,18 @@ class LiveBatch {
     dk::ImageLayoutMaker(device).setType(cube ? DkImageType_Cubemap : DkImageType_2D)
         .setDimensions(w,h).setFormat(format).initialize(layout);
     const auto size=(layout.getSize()+DK_MEMBLOCK_ALIGNMENT-1)&~(DK_MEMBLOCK_ALIGNMENT-1);
-    if (!tex.storage)
-      tex.storage=dk::MemBlockMaker(device,size).setFlags(DkMemBlockFlags_Image|DkMemBlockFlags_GpuCached).create();
-    else if (tex.storage.getSize()!=size) return false;
+    if (!tex.storage) {
+      tex.storage=spareImages.take(size);
+      if (tex.storage) ++reusedImages;
+      else {
+        const auto flags=DkMemBlockFlags_Image|DkMemBlockFlags_GpuCached;
+        tex.storage=dk::MemBlockMaker(device,size).setFlags(flags).create();
+        if (!tex.storage) {
+          spareImages.clear();
+          tex.storage=dk::MemBlockMaker(device,size).setFlags(flags).create();
+        }
+      }
+    } else if (tex.storage.getSize()!=size) return false;
     else if (tex.lastBatch==submissions) cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image);
     if (!tex.storage) return false;
     dk::Image image;
@@ -346,12 +365,15 @@ class LiveBatch {
               const LiveTexture* aux1=nullptr,const LiveTexture* aux2=nullptr) {
     if (!extra.empty() && (!second || (extra.size()!=1 && extra.size()!=3 && extra.size()!=7))) return false;
     auto* mesh=decl ? decl->cached : nullptr;
+    const auto* direct=decl && decl->direct && decl->direct->words ? decl->direct : nullptr;
+    if (direct && (mesh || !grid.empty())) return false;
     const auto vertices=grid.empty() ? std::span<const uint32_t>(mesh ? mesh->packed : src.vertices) : grid;
-    if (!src.fetch || vertices.empty() || src.indices.empty() ||
-        vertices.size()>2*1024*1024 || src.indices.size()>65535 ||
+    const size_t words=direct ? direct->words : vertices.size();
+    if (!src.fetch || !words || src.indices.empty() ||
+        words>2*1024*1024 || src.indices.size()>65535 ||
         !dst.vertex.shader.isValid() || !dst.pixel.shader.isValid() ||
         (!tex && second) || (tex && !tex->storage)) return false;
-    const unsigned vb=vertices.size_bytes(), ib=src.indices.size()*2;
+    const unsigned vb=words*4, ib=src.indices.size()*2;
     if (!begin((mesh && mesh->resident ? 0 : align(vb))+align(ib)+4096+768+(pixelBank ? 4096 : 0))) return false;
     if (decl || (dst.depth && !dst.raster.uiLayer)) uiOnly=false;
     const auto imageSet=data.getGpuAddr(),samplerSet=imageSet+samplerOffset;
@@ -367,9 +389,9 @@ class LiveBatch {
       tex->lastBatch=submissions;
     }
     DkBufExtents vertexBank{};
-    if (decl && decl->caster.source) {
+    if (decl && decl->bank.source) {
       vertexBank={data.getGpuAddr()+used,4096};
-      decl->caster.upload(static_cast<uint8_t*>(data.getCpuAddr())+used);
+      decl->bank.upload(static_cast<uint8_t*>(data.getCpuAddr())+used);
       used+=4096;
     } else vertexBank=put(src.vertexConstants.data(),4096);
     // A flush in begin() invalidates all offsets, so check the batch here.
@@ -378,7 +400,11 @@ class LiveBatch {
       triedMeshStorage=true;
       meshStorage=dk::MemBlockMaker(device,world::MeshCache::storageBytes).create();
     }
-    if (mesh && mesh->resident) {
+    if (direct) {
+      geometry={data.getGpuAddr()+used,vb};
+      direct->upload(static_cast<uint32_t*>(data.getCpuAddr())+used/4);
+      used+=align(vb);
+    } else if (mesh && mesh->resident) {
       geometry={mesh->gpu,vb};
       mesh->lastReader=submissions;
       savedVertexBytes+=vb;

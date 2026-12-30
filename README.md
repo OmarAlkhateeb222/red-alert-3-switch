@@ -8,7 +8,9 @@ I finally got Red Alert 3 running on my Switch! I used GPT-6.3 Astra with extra-
 
 **I reached Vladivostok on Switch.** I finished the first two Soviet missions and started building a base on the island in mission 3. The cutscene after mission 2 played in sync in my 0.26.2 test. The tutorials are playable, the commander video appears beside the minimap, and the cages around Natasha and the War Bears are visible. I haven't finished testing mission 3 or the rest of the campaign.
 
-The main branch builds **0.26.7**. Moving units now cast shadows at 1024×1024, up from 512×512, with a fresh map each frame. Scenery stays at 1024×1024. The renderer can start a large shadow pass while the CPU prepares the main scene. It also avoids redundant state changes and keeps replaced textures alive until the GPU finishes reading them. The new shadow filtering passed a desktop rendering test. Switch performance for this build still needs measurement.
+The main branch builds **0.26.8**. The renderer can reuse a texture when only its filtering or wrapping changes. It also recycles image memory after the GPU finishes with it, converts common Xbox texture layouts in larger blocks and copies eligible vertex data directly into the upload buffer. Resolution stays at 1280×720. Moving units and scenery each have a 1024×1024 shadow map. Switch performance for this build still needs measurement.
+
+On [0.26.7](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/8205b0ebd8e96bca23d7447ef8b4f889afcf5d58a249f22b7fa672da6ca930be), moving shadows increased from 512×512 to 1024×1024 and still updated every frame with moving casters. The renderer could start a large shadow pass while the CPU prepared the main scene.
 
 On [0.26.6](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/206168257f60453e399aaa0b7804a760d36f7b8d1efbfb5a90ebffc8bcf3b46b), the separate moving shadow map received draws on 12,472 of 12,540 measured gameplay frames. The game now shades submerged vehicle pixels separately from beach foam. The submarine's appearance still needs visual confirmation.
 
@@ -22,6 +24,9 @@ On [0.26.3](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/c672613f
 
 | Scene | Average FPS | Sample |
 | --- | ---: | ---: |
+| Handheld gameplay, 0.26.7 | 24.83 | 10,080 gameplay frames |
+| Infantry, same run | 23.61 | 5,040 frames |
+| Electrical attacks, same run | 21.66 | 2,400 frames |
 | Handheld gameplay, 0.26.6 | 24.42 | 12,540 gameplay frames |
 | Infantry, same run | 23.87 | 7,500 frames |
 | Electrical attacks, same run | 21.30 | 1,620 frames |
@@ -42,6 +47,8 @@ On [0.26.3](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/c672613f
 | Krasna-45, 0.26.1 | 24.27 | 15,000 gameplay frames |
 | Krasna-45, 0.26.0 | 28.55 | 4,680 gameplay frames |
 | Krasna-45, 0.25.0 | 24.90 | 11,760 gameplay frames |
+
+In 0.26.7, 27 of 168 gameplay intervals reached 29 FPS. The last 480 frames of combat averaged 17.69 FPS. All 49 clock samples showed 1,326 MHz CPU, 460.8 MHz GPU and 1,600 MHz memory. Combat intensity varied between runs, so the averages alone cannot tell us how much a code change helped.
 
 The 0.26.6 run used the same clocks in all 59 samples (1,326 MHz CPU, 460.8 MHz GPU, 1,600 MHz memory). Six of 209 gameplay intervals reached 29 FPS. During electrical attacks the game averaged 202 model draws and 498 shadow draws per frame. About a third of those frames took at least 50 ms. A steady 30 FPS remains a goal.
 

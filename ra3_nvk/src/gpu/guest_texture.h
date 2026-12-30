@@ -1,6 +1,7 @@
 #pragma once
 
 #include <rex/graphics/pipeline/texture/util.h>
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
@@ -55,6 +56,48 @@ inline std::array<uint32_t,16> decompress(xe::TextureFormat format,const uint32_
   return out;
 }
 
+// In 4, 8 and 16 byte formats a 32x32 tile starts on a whole tile boundary
+// and each aligned 16-byte group is contiguous. Derive the offsets from the
+// SDK once per format. Smaller formats have a different interleaving.
+template<unsigned Bytes>
+inline bool untile(std::span<const std::byte> src,std::span<uint32_t> dst,
+                   unsigned cols,unsigned rows,unsigned pitch,xe::Endian endian) {
+  static_assert(Bytes==4 || Bytes==8 || Bytes==16);
+  constexpr unsigned group=16/Bytes, perRow=32/group, tileBytes=32*32*Bytes;
+  if (!cols || !rows || cols%32 || pitch%32 || pitch<cols ||
+      uint64_t(cols)*rows*Bytes!=dst.size_bytes()) return false;
+  static const auto offsets=[] {
+    std::array<uint16_t,32*perRow> table{};
+    for (unsigned y=0;y<32;++y) for (unsigned i=0;i<perRow;++i)
+      table[y*perRow+i]=uint16_t(util::GetTiledOffset2D(i*group,y,32,std::countr_zero(Bytes)));
+    return table;
+  }();
+  // The final tile row can be partial, including 720p framebuffers.
+  const uint64_t last=uint64_t((rows-1)/32)*(pitch/32)+cols/32-1;
+  const unsigned end=(((rows-1)%32)+1)*perRow;
+  const unsigned extent=*std::max_element(offsets.begin(),offsets.begin()+end)+16;
+  if (last*tileBytes+extent>src.size()) return false;
+  for (unsigned y=0;y<rows;++y) {
+    auto* out=dst.data()+size_t(y)*cols*(Bytes/4);
+    const auto* row=offsets.data()+(y%32)*perRow;
+    const auto* tile=src.data()+size_t(y/32)*(pitch/32)*tileBytes;
+    for (unsigned x=0;x<cols/32;++x) {
+      for (unsigned i=0;i<perRow;++i)
+        std::memcpy(out+4*(x*perRow+i),tile+x*tileBytes+row[i],16);
+    }
+  }
+  // Apply the same word permutation to the contiguous output in one pass.
+  switch (endian) {
+    case xe::Endian::kNone: break;
+    case xe::Endian::k8in16:
+      for (auto& v:dst) v=((v&0x00ff00ffu)<<8)|((v&0xff00ff00u)>>8);
+      break;
+    case xe::Endian::k8in32: for (auto& v:dst) v=std::byteswap(v); break;
+    case xe::Endian::k16in32: for (auto& v:dst) v=std::rotl(v,16); break;
+  }
+  return true;
+}
+
 // Single base level. The SDK supplies the row stride and tile address equations
 // in units of format blocks. Check the complete mapped extent before any reads.
 template<class Read>
@@ -87,6 +130,12 @@ std::expected<std::vector<uint32_t>,const char*> decode(const xe::xe_gpu_texture
     return std::unexpected("Unmapped texture");
   const uint32_t columns=(width+blockWidth-1)/blockWidth, rows=(height+blockWidth-1)/blockWidth;
   std::vector<uint32_t> out(keepBlocks ? columns*rows*(bytes/4) : width*height);
+  if (tf.tiled && !x0 && !y0 && !rgba4 && (raw || keepBlocks)) {
+    const bool done=bytes==4 ? untile<4>(src,out,columns,rows,pitch,tf.endianness) :
+                    bytes==8 ? untile<8>(src,out,columns,rows,pitch,tf.endianness) :
+                               untile<16>(src,out,columns,rows,pitch,tf.endianness);
+    if (done) return out;
+  }
   for (uint32_t y=0;y<height;y+=blockWidth) {
     for (uint32_t x=0;x<width;x+=blockWidth) {
       const uint32_t bx=x0+x/blockWidth, by=y0+y/blockWidth;

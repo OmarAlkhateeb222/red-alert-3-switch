@@ -170,23 +170,63 @@ inline Fetch atlasKey(Fetch tf) {
   return tf;
 }
 
+// Wrapping and filtering are draw state. They never affect the bytes decoded
+// from the base level. Keep format, mip placement, swizzle and size in the key.
+inline bool sameImage(Fetch a,Fetch b) {
+  a.clamp_x=b.clamp_x;
+  a.clamp_y=b.clamp_y;
+  a.mag_filter=b.mag_filter;
+  a.min_filter=b.min_filter;
+  a.mip_filter=b.mip_filter;
+  a.aniso_filter=b.aniso_filter;
+  a.lod_bias=b.lod_bias;
+  return !std::memcmp(&a,&b,sizeof(a));
+}
+
+// A single address can have more than one view, for example a diffuse map
+// and an opaque-alpha variant. Keep distinct images in the existing LRU.
+// Switching views invalidates the same-frame shortcut for the other view.
+template<class Slots>
+auto* atlasSlot(Slots& slots,uint8_t& hint,const Fetch& tf,bool clean,
+                typename Slots::value_type* pinned,typename Slots::value_type* other) {
+  auto available=[&](auto& e){return &e!=pinned && &e!=other;};
+  auto matches=[&](auto& e){return e.cleaned==clean && sameImage(tf,e.source.descriptor);};
+  auto& recent=slots[hint];
+  if (available(recent) && matches(recent)) return &recent;
+  typename Slots::value_type *found=nullptr,*oldest=nullptr;
+  for (auto& e:slots) {
+    if (e.source.descriptor.base_address==tf.base_address) {
+      if (available(e) && matches(e)) found=&e;
+      else { e.checked=0; e.source.scan={}; }
+    }
+    if (available(e) && (!oldest || e.source.used<oldest->source.used)) oldest=&e;
+  }
+  auto* slot=found ? found : oldest;
+  if (slot) hint=uint8_t(slot-slots.data());
+  return slot;
+}
+
 // Guest texture addresses can be recycled. Keep exact byte comparisons,
-// but amortize the vector-to-scalar reduction over four cache lines.
+// with four independent 64-byte comparisons per reduction on ARM64.
 inline bool equalBytes(const std::byte* a,const std::byte* b,size_t size) {
 #if defined(__aarch64__)
-  auto diff=[&](unsigned i) {
-    return veorq_u8(vld1q_u8(reinterpret_cast<const uint8_t*>(a+i)),
-                    vld1q_u8(reinterpret_cast<const uint8_t*>(b+i)));
-  };
   auto line=[&](unsigned i) {
-    return vorrq_u8(vorrq_u8(diff(i),diff(i+16)),vorrq_u8(diff(i+32),diff(i+48)));
+    const auto x=vld1q_u8_x4(reinterpret_cast<const uint8_t*>(a+i));
+    const auto y=vld1q_u8_x4(reinterpret_cast<const uint8_t*>(b+i));
+    const auto lo=vorrq_u8(veorq_u8(x.val[0],y.val[0]),veorq_u8(x.val[1],y.val[1]));
+    const auto hi=vorrq_u8(veorq_u8(x.val[2],y.val[2]),veorq_u8(x.val[3],y.val[3]));
+    // A pairwise maximum preserves every nonzero difference and avoids a
+    // serial OR dependency spanning all sixteen vectors.
+    return vpmaxq_u8(lo,hi);
   };
   for (;size>=256;size-=256,a+=256,b+=256) {
     if (size>=1024) {
       __builtin_prefetch(a+768,0,0);
       __builtin_prefetch(b+768,0,0);
+      __builtin_prefetch(a+896,0,0);
+      __builtin_prefetch(b+896,0,0);
     }
-    auto lo=vorrq_u8(line(0),line(64)),hi=vorrq_u8(line(128),line(192));
+    auto lo=vpmaxq_u8(line(0),line(64)),hi=vpmaxq_u8(line(128),line(192));
     if (vmaxvq_u8(vorrq_u8(lo,hi))) return false;
   }
   for (;size>=64;size-=64,a+=64,b+=64) if (vmaxvq_u8(line(0))) return false;
@@ -269,9 +309,13 @@ struct Atlas {
     out.height=tf.size_2d.height+1;
     const unsigned w=out.width,h=out.height;
     if (!screen::baseLevel(tf,w,h) || h>2048 || w*h>2048*2048) return false;
-    if (resident && !bytes.empty() && !std::memcmp(&tf,&descriptor,sizeof(tf))) {
+    if (resident && !bytes.empty() && sameImage(tf,descriptor)) {
       auto now=read(uint32_t(tf.base_address)<<12,bytes.size());
-      if (scan.matches(now,bytes,native ? worldFrame : 0)) {
+      // Always check the entire source on a sampler change. Update the draw
+      // descriptor even if we can keep the existing GPU image.
+      const bool unchanged=!std::memcmp(&tf,&descriptor,sizeof(tf));
+      if (scan.matches(now,bytes,native && unchanged ? worldFrame : 0)) {
+        descriptor=tf;
         out.rgba.clear();
         return true;
       }

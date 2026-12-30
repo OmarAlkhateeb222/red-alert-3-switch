@@ -211,11 +211,9 @@ struct Pacing {
   }
 };
 
-// Keep the light map and its receiver matrix together. Reusing the image with
-// a new camera's transform would make the shadows slide while panning.
-// A shadow draw consumes its register view synchronously, before the next
-// command packet. Only the final copy goes into the GPU recording arena.
-struct CasterBank {
+// Native draws consume this register view before the next command packet.
+// Only shadows need to override the projection in the final GPU copy.
+struct NativeBank {
   const uint32_t* source=nullptr;
   const uint32_t* projection=nullptr;
   void upload(void* destination) const {
@@ -223,6 +221,8 @@ struct CasterBank {
     if (projection) std::memcpy(static_cast<uint32_t*>(destination)+119*4,projection,16*4);
   }
 };
+// Keep the light map and its receiver matrix together. Reusing the image with
+// a new camera's transform would make the shadows slide while panning.
 struct LightHistory {
   unsigned remaining=0;
   bool rendered=false,valid=false,ground=false;
@@ -232,7 +232,7 @@ struct LightHistory {
   bool reuse() const { return remaining!=0; }
   // A cached receiver uses the matching light camera. Replace only its
   // projection rows. Model and bone transforms at c124+ must stay live.
-  void caster(CasterBank& bank) {
+  void caster(NativeBank& bank) {
     bank.projection=nullptr;
     if (reuse() && cameraReady) bank.projection=camera.data();
     else if (!cameraReady) {
@@ -446,6 +446,21 @@ struct MeshCache {
   }
 };
 
+// Uncached streams without packed-normal conversions can be byte-swapped
+// straight into the upload arena. All spans expire at the end of this draw.
+struct DirectVertices {
+  struct Part { const std::byte* source; unsigned words; xe::Endian endian; };
+  std::array<Part,maxAttributes> parts;
+  unsigned count=0,words=0;
+  void upload(uint32_t* dst) const {
+    for (unsigned i=0;i<count;++i) {
+      const auto& p=parts[i];
+      copyWords(dst,p.source,p.words,p.endian);
+      dst+=p.words;
+    }
+  }
+};
+
 struct Declaration {
   struct Input {
     unsigned stream,offset;
@@ -461,7 +476,8 @@ struct Declaration {
   uint64_t vertexProgram=0;
   MeshCache* cache=nullptr;
   mutable MeshCache::Entry* cached=nullptr;
-  CasterBank caster{};
+  NativeBank bank{};
+  DirectVertices* direct=nullptr;
 
   static unsigned width(Format format) {
     switch (format) {
@@ -535,9 +551,14 @@ struct Declaration {
   bool unpackRange(const Registers& regs,unsigned first,unsigned last,Read&& read,
                    std::vector<uint32_t>& vertices,GenericVertex::Swizzles& swizzles) const {
     cached=nullptr;
+    if (direct) direct->count=direct->words=0;
     if (last>65535 || !count || !buffers) return false;
+    if (buffers>maxAttributes || count>maxAttributes) return false;
     for (unsigned i=0;i<count;++i) swizzles[i]=attr[i].swizzle;
     if (tileGrid) return grid(regs,read,vertices,first);
+    bool stream=direct!=nullptr;
+    for (unsigned i=0;stream && i<count;++i)
+      if (attr[i].format==Format::k_10_11_11 || attr[i].format==Format::k_11_11_10) stream=false;
     unsigned total=0;
     for (unsigned i=0;i<buffers;++i) {
       auto& b=streams[i];
@@ -574,6 +595,9 @@ struct Declaration {
         cached->source.assign(data.begin(),data.end());
         if (cached->packed.capacity()<total) cached->packed=std::vector<uint32_t>(total);
         else cached->packed.resize(total);
+      } else if (stream) {
+        direct->parts[i]={data.data(),b.words,vf.endian};
+        continue;
       } else if (vertices.size()<total) vertices.resize(total);
       auto* dest=cached ? cached->packed.data() : vertices.data()+b.start;
       copyWords(dest,cached ? cached->source.data() : data.data(),b.words,vf.endian);
@@ -586,7 +610,10 @@ struct Declaration {
         if (!done) for (unsigned j=a.offset;j<b.words;j+=b.stride) dest[j]=normal10(dest[j],a.format);
       }
     }
-    if (!cached) vertices.resize(total);
+    if (!cached) {
+      if (stream) { direct->count=buffers; direct->words=total; }
+      else vertices.resize(total);
+    }
     return true;
   }
 };

@@ -116,6 +116,8 @@ bool DekoIndexedProcessor::SetupContext() {
   marks=highlightTests=outlined=reflected=0;
   fogFrames=mirrorDraws=wakeDraws=waterMirrors=waterWakes=underwater=0;
   movingCasters=movingFrames=hullDraws=0;
+  samplerReuses=0;
+  directBytes=0;
   movingDrawn=false;
   fogReady=fogChecked=false;
   mirror=wakes={};
@@ -170,6 +172,7 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   auto read=[&](uint32_t a,size_t n){return mapPhysicalRead(*memory_,a,n);};
   const IndexedOutput::WorldProgram* program=nullptr;
   world::Declaration native;
+  world::DirectVertices direct;
   std::optional<frame::State> state;
   std::span<const uint32_t> grid;
   const bool movie=pixelKey_==screen::videoPixel;
@@ -232,12 +235,14 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
       state->system[11]=pixelKey_==world::spritePixel ? 2.2f : 1.f;
     }
     if (!material->effect() && !material->terrain() && !ocean) native.cache=&meshes;
+    native.direct=&direct;
+    const bool borrow=!material->terrain() && !ocean && !reflect && !wake && !traceLayers;
     if (!ui::geometry(regs,native,read,src,material->effect() || ocean,material->translated(),
                       material->strips(),material->beam(),
-                      material->shadow() ? &native.caster.source : nullptr)) return "mesh";
+                      borrow || material->shadow() ? &native.bank.source : nullptr)) return "mesh";
     if (material->terrain() || (ocean && light.reuse())) light.terrain(src.vertexConstants);
     if (material->shadow()) {
-      light.caster(native.caster);
+      light.caster(native.bank);
       if (scene!=View::FullShadows && world::mobileCaster(pixelKey_)) state->system[11]=1.f;
     }
     if ((reflect || wake) && !view.ready && !view.project(src.vertexConstants,*state,wake))
@@ -344,28 +349,22 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     using F=screen::Format;
     const bool bc=tf.format==F::k_DXT1 || tf.format==F::k_DXT2_3 || tf.format==F::k_DXT4_5;
     if (!tf.base_address || tf.type!=screen::xe::FetchConstantType::kTexture) return nullptr;
-    // This only accelerates the LRU search. The descriptor, frame and
-    // guest byte checks below still decide whether a texture is valid.
+    const bool clean=!material && tf.format==F::k_DXT4_5 &&
+                     tf.swizzle==screen::xe::XE_GPU_TEXTURE_SWIZZLE_RGBA;
     auto& hint=recentAtlas[(tf.base_address*2654435761u)>>23];
-    auto* slot=&atlases[hint];
-    if (slot==pinned || slot==other || slot->source.descriptor.base_address!=tf.base_address) {
-      slot=nullptr;
-      for (auto& e:atlases) {
-        if (&e==pinned || &e==other) continue;
-        if (e.source.descriptor.base_address==tf.base_address) { slot=&e; break; }
-        if (!slot || e.source.used<slot->source.used) slot=&e;
-      }
-      if (!slot) return nullptr;
-      hint=uint8_t(slot-atlases.data());
-    }
+    auto* slot=ui::atlasSlot(atlases,hint,tf,clean,pinned,other);
+    if (!slot) return nullptr;
     src.rgba.clear();
     const bool cube=index==4 && material && material->water();
-    if (!((bc || cube) && slot->storage && slot->checked==swaps+1 &&
+    const bool resident=slot->storage && slot->cleaned==clean;
+    if (!((bc || cube) && resident && slot->checked==swaps+1 &&
           !std::memcmp(&tf,&slot->source.descriptor,sizeof(tf)))) {
-      const bool resident=bool(slot->storage);
       const bool stableWorld=bc && material && !material->effect() && !material->water();
+      const bool rebound=resident && !cube && ui::sameImage(tf,slot->source.descriptor) &&
+                         std::memcmp(&tf,&slot->source.descriptor,sizeof(tf));
       if (cube ? !slot->source.oceanCube(tf,read,src,resident)
                : !slot->source.prepare(tf,read,src,resident,bc,stableWorld ? swaps+1 : 0)) return nullptr;
+      samplerReuses+=rebound && src.rgba.empty();
     }
     if (!src.rgba.empty()) {
       if (cube && !waterDraws) {
@@ -377,8 +376,7 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
         }
         std::fprintf(stderr,"[RA3 sky] lit=%u peak_fp16=%04x\n",lit,peak);
       }
-      if (!material && tf.format==F::k_DXT4_5 && tf.swizzle==screen::xe::XE_GPU_TEXTURE_SWIZZLE_RGBA)
-        padding+=ui::clearPadding(src.rgba);
+      if (clean) padding+=ui::clearPadding(src.rgba);
       auto retire=[&](LiveTexture& entry) {
         if (entry.storage && !output.RetireTexture(entry)) return false;
         entry.storage={};
@@ -397,6 +395,7 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
         *oldest={};
       }
       if (!output.Upload(*slot,src.rgba)) { *slot={}; return nullptr; }
+      slot->cleaned=clean;
       ++uploads;
     }
     slot->checked=swaps+1;
@@ -492,6 +491,7 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     return "submit";
   }
   if (mask) mask->lastBatch=output.Batches();
+  directBytes+=uint64_t(direct.words)*4;
   if (sky) sky->lastBatch=output.Batches();
   ++uiDraws;
   if (beforeUploads==uploads) ++cacheHits;
@@ -822,7 +822,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
   if ((++swaps%60)==0 || swaps==1) {
     const uint64_t now=duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
     const auto& w=pacing.window;
-    char row[1280];
+    char row[1536];
     const auto n=std::snprintf(row,sizeof(row),
                  "[RA3 layers] frames=%u draws=%u hits=%u missed=%u interval_ms=%llu "
                  "grid_hits=%u insets=%u inset_miss=%u gamma=%u marks=%u highlight_tests=%u outlines=%u sky=%u\n"
@@ -834,6 +834,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  "large_hits=%u mesh_misses=%u resident_kib=%llu "
                  "moving_casters=%u moving_frames=%u hull_draws=%u "
                  "splits=%u kept_images=%u reused_states=%u "
+                 "sampler_reuses=%u image_reuses=%u direct_kib=%llu "
                  "fog=%u mirror=%u wakes=%u water_mirror=%u water_wakes=%u underwater=%u "
                  "max_us=%llu ge50=%u ge100=%u light_n=%u light_us=%llu other_n=%u other_us=%llu\n",
                  uiFrames,uiDraws,cacheHits,uiMiss,(unsigned long long)(lastTick ? now-lastTick : 0),
@@ -847,6 +848,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  meshes.largeHits,meshes.misses,(unsigned long long)(output.SavedVertexBytes()/1024),
                  movingCasters,movingFrames,hullDraws,
                  output.Splits(),output.KeptImages(),output.ReusedStates(),
+                 samplerReuses,output.ReusedImages(),(unsigned long long)(directBytes/1024),
                  fogFrames,mirrorDraws,wakeDraws,waterMirrors,waterWakes,underwater,
                  (unsigned long long)w.longest,w.over50,w.over100,w.lights,(unsigned long long)w.lightUs,
                  w.others,(unsigned long long)w.otherUs);

@@ -91,6 +91,7 @@ __pycache__/
 !/ra3_nvk/src/gpu/indexed_stream.h
 !/ra3_nvk/src/gpu/indexed_output.h
 !/ra3_nvk/src/gpu/guest_texture.h
+!/ra3_nvk/src/gpu/image_pool.h
 !/ra3_nvk/src/gpu/dksh.h
 !/ra3_nvk/src/gpu/dksh_file.h
 !/ra3_nvk/src/gpu/shader_addresses.h

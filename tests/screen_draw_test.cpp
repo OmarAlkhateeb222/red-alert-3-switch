@@ -1,4 +1,5 @@
 #include "world_draw.h"
+#include "image_pool.h"
 #include <cassert>
 #include <cstdio>
 #include <memory>
@@ -182,6 +183,36 @@ int main(int argc,char** argv) {
   std::puts("PASS: quads, triangle lists, RGB10A2, flipped linear/tiled 4:2:0, endian, truncated and overlapping inputs.");
   using namespace ra3::gpu;
   {
+    struct Block {
+      std::unique_ptr<unsigned> size;
+      size_t getSize() const { return *size; }
+      Block& operator=(std::nullptr_t) { size.reset(); return *this; }
+    };
+    ImagePool<Block> pool;
+    Block a{std::make_unique<unsigned>(4096)},b{std::make_unique<unsigned>(8192)};
+    Block huge{std::make_unique<unsigned>(4*1024*1024)};
+    auto* id=a.size.get();
+    pool.release(a);
+    pool.release(b);
+    pool.release(huge);
+    assert(!a.size && !b.size && huge.size && !pool.take(2048).size);
+    auto first=pool.take(4096);
+    assert(first.size.get()==id && !pool.take(4096).size);
+    pool.clear();
+    assert(!pool.take(8192).size);
+    pool.release(huge);
+    assert(!huge.size);
+    pool.release(first);
+    assert(first.size.get()==id);
+    pool.clear();
+    for (unsigned i=0;i<17;++i) {
+      Block small{std::make_unique<unsigned>(4096)};
+      pool.release(small);
+      assert(bool(small.size)==(i==16));
+    }
+    std::puts("PASS: retired image inventory, size matching, ownership and allocation limits.");
+  }
+  {
     Inset inset;
     for (unsigned w:{288u,512u}) for (bool tiled:{false,true}) {
       const unsigned addresses[]={addr,0x200000,0x300000};
@@ -280,7 +311,7 @@ int main(int argc,char** argv) {
     std::array<uint32_t,1024> caster{};
     for (unsigned f=1;f<=12;++f) {
       caster.fill(f);
-      world::CasterBank view{caster.data()};
+      world::NativeBank view{caster.data()};
       reuse.caster(view);
       world::Bank uploaded{};
       view.upload(uploaded.data());
@@ -364,6 +395,35 @@ int main(int argc,char** argv) {
     auto atlas=std::bit_cast<Fetch>(std::array<uint32_t,6>{0x82000002,addr|0x54,0x001fe0ff,0xd10,0x140,0x10a00});
     assert(cache.prepare(atlas,read,batch,false,true) && batch.rgba.size()*4==65536);
     assert(cache.prepare(atlas,read,batch,true,true) && batch.rgba.empty());
+    auto repeat=atlas;
+    repeat.clamp_x=xe::ClampMode::kClampToEdge;
+    repeat.lod_bias=5;
+    repeat.min_filter=xe::TextureFilter(1);
+    assert(ui::sameImage(atlas,repeat));
+    assert(cache.prepare(repeat,read,batch,true,true) && batch.rgba.empty());
+    assert(!std::memcmp(&cache.descriptor,&repeat,sizeof(repeat)));
+    data[addr+34567]^=0x40;
+    assert(cache.prepare(atlas,read,batch,true,true) && !batch.rgba.empty());
+    data[addr+34567]^=0x40;
+    auto opaque=atlas;
+    opaque.swizzle=XE_GPU_MAKE_TEXTURE_SWIZZLE(R,G,B,1);
+    assert(!ui::sameImage(atlas,opaque));
+    struct Slot { ui::Atlas source; uint32_t checked=0; bool cleaned=false; };
+    std::array<Slot,3> slots{};
+    uint8_t hint=0;
+    slots[0].source.descriptor=atlas;
+    slots[0].source.used=4;
+    slots[0].checked=42;
+    slots[0].source.scan.stable=4;
+    assert(ui::atlasSlot(slots,hint,repeat,false,nullptr,nullptr)==&slots[0]);
+    assert(ui::atlasSlot(slots,hint,opaque,false,nullptr,nullptr)==&slots[1]);
+    assert(!slots[0].checked && !slots[0].source.scan.stable);
+    slots[1].source.descriptor=opaque;
+    slots[1].source.used=5;
+    assert(ui::atlasSlot(slots,hint,atlas,false,nullptr,nullptr)==&slots[0]);
+    assert(ui::atlasSlot(slots,hint,atlas,true,nullptr,nullptr)==&slots[2]);
+    assert(ui::atlasSlot(slots,hint,atlas,false,&slots[0],&slots[2])==&slots[1]);
+    std::puts("PASS: sampler-only image reuse, changed bytes, alternate swizzles and pinned atlases.");
     std::puts("PASS: cage, cliff and caster bindings, shared 256x256 BC3 props atlas.");
   }
   {
@@ -490,7 +550,7 @@ int main(int argc,char** argv) {
   {
     const auto expected=batch.vertexConstants;
     batch.vertexConstants.fill(0x1257ab78);
-    world::CasterBank caster{};
+    world::NativeBank caster{};
     assert(ui::geometry(regs,decl,read,batch,false,false,false,false,&caster.source));
     assert(caster.source && batch.vertexConstants[700]==0x1257ab78);
     caster.upload(batch.vertexConstants.data());
@@ -587,6 +647,37 @@ int main(int argc,char** argv) {
     }
   }
   std::puts("PASS: intact BC1, BC2 and BC3 blocks match the reference decoder.");
+  {
+    auto compare=[&]<unsigned bytes>(unsigned cols,unsigned rows,unsigned pitch) {
+      const unsigned extent=pitch*((rows+31)/32)*32*bytes;
+      std::vector<std::byte> source(extent);
+      for (unsigned i=0;i<extent;++i) source[i]=std::byte((37*i)^(i>>5)^(i>>14));
+      std::vector<uint32_t> actual(cols*rows*(bytes/4));
+      unsigned needed=0;
+      for (unsigned e=0;e<4;++e) {
+        auto order=xe::Endian(e);
+        assert(texture::untile<bytes>(source,actual,cols,rows,pitch,order));
+        for (unsigned y=0;y<rows;++y) for (unsigned x=0;x<cols;++x) {
+          const unsigned offset=texture::util::GetTiledOffset2D(x,y,pitch,std::countr_zero(bytes));
+          needed=std::max(needed,offset+bytes);
+          for (unsigned w=0;w<bytes/4;++w) {
+            uint32_t word;
+            std::memcpy(&word,source.data()+offset+4*w,4);
+            assert(actual[(y*cols+x)*(bytes/4)+w]==xe::GpuSwap(word,order));
+          }
+        }
+      }
+      source.resize(needed);
+      assert(texture::untile<bytes>(source,actual,cols,rows,pitch,xe::Endian::kNone));
+      source.pop_back();
+      assert(!texture::untile<bytes>(source,actual,cols,rows,pitch,xe::Endian::kNone));
+    };
+    compare.operator()<4>(1280,720,1280);
+    compare.operator()<4>(96,65,128);
+    compare.operator()<8>(128,64,160);
+    compare.operator()<16>(96,33,128);
+    std::puts("PASS: exact tiled RGBA and BC words, four endian modes, row padding, partial tiles and truncation.");
+  }
   std::array<uint32_t,8> blocks={0x924900ff,0x24924924,0x000007e0,0x01010101,
                                  0x924800ff,0x24924924,0x000007e0,0x01010101};
   auto before=texture::decompress(Format::k_DXT4_5,blocks.data());
@@ -595,6 +686,40 @@ int main(int argc,char** argv) {
   assert(ui::clearPadding(blocks)==0);
   std::puts("PASS: invisible menu padding only, movie repeats, chroma and matrix changes, refresh limit.");
   if (argc<2) return 0;
+  {
+    world::Declaration mesh;
+    mesh.buffers=mesh.count=2;
+    mesh.streams[0]={93,4,3,0,0};
+    mesh.streams[1]={94,2,2,0,0};
+    mesh.attr[0]={0,0,world::Format::k_32_32_32_FLOAT,false,false,{}};
+    mesh.attr[1]={1,0,world::Format::k_32_32_FLOAT,false,false,{}};
+    world::DirectVertices direct;
+    std::vector<uint32_t> reference,scratch{123};
+    for (unsigned order=0;order<4;++order) {
+      for (unsigned i=0;i<2;++i) {
+        auto buf=vf;
+        buf.address=addr/4+i*256;
+        buf.size=512;
+        buf.endian=xe::Endian((order+i)%4);
+        std::memcpy(&regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+2*(93+i)],&buf,sizeof(buf));
+      }
+      mesh.direct=nullptr;
+      assert(mesh.unpackRange(regs,5,31,read,reference,batch.fetch.emplace()));
+      mesh.direct=&direct;
+      assert(mesh.unpackRange(regs,5,31,read,scratch,batch.fetch.emplace()));
+      assert(scratch.size()==1 && scratch[0]==123 && direct.words==reference.size());
+      std::vector<uint32_t> uploaded(direct.words);
+      direct.upload(uploaded.data());
+      assert(uploaded==reference);
+      assert(!mesh.unpackRange(regs,5,31,[&](uint32_t a,size_t n){return read(a,n-1);},
+                               scratch,batch.fetch.emplace()));
+      assert(!direct.words);
+    }
+    mesh.attr[1].format=world::Format::k_10_11_11;
+    assert(mesh.unpackRange(regs,5,31,read,scratch,batch.fetch.emplace()));
+    assert(!direct.words && scratch.size()==reference.size());
+    std::puts("PASS: direct multistream uploads match packed vertices and preserve normal conversion.");
+  }
   {
     world::MeshCache cache;
     world::Declaration mesh;

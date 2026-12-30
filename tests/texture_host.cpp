@@ -299,6 +299,9 @@ int main(int argc, char** argv) {
     palette[173]=0xff00ffff;
     bind(0,GL_UNIFORM_BUFFER,palette,sizeof(palette));
     glBindBufferBase(GL_UNIFORM_BUFFER,0,buffers[0]);
+    float rows[16]={.5f,0,0,.5f,0,0,0,.5f,0,0,0,1,1,0};
+    bind(1,GL_UNIFORM_BUFFER,rows,sizeof(rows));
+    glBindBufferBase(GL_UNIFORM_BUFFER,1,buffers[1]);
     glGenTextures(1,textures);
     glBindTexture(GL_TEXTURE_2D,textures[0]);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
@@ -317,6 +320,28 @@ int main(int argc, char** argv) {
         require(!p[0] && !p[1] && !p[2],"unselected pixels, model interior and screen edge");
     }
     require(!glGetError(),"outline readback");
+    GLuint maps[2]{};
+    glGenTextures(2,maps);
+    std::array<uint8_t,256> visibility{};
+    for (unsigned j=0;j<256;++j) visibility[j]=j%16<8 ? 0 : 255;
+    for (unsigned i=0;i<2;++i) {
+      glActiveTexture(GL_TEXTURE1+i);
+      glBindTexture(GL_TEXTURE_2D,maps[i]);
+      glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+      glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+      glTexImage2D(GL_TEXTURE_2D,0,GL_R8,16,16,0,GL_RED,GL_UNSIGNED_BYTE,visibility.data());
+    }
+    rows[13]=1;
+    bind(1,GL_UNIFORM_BUFFER,rows,sizeof(rows));
+    glBindBufferBase(GL_UNIFORM_BUFFER,1,buffers[1]);
+    glClearColor(1,1,1,1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glDrawArrays(GL_TRIANGLES,0,3);
+    glReadPixels(0,0,16,16,GL_RGBA,GL_UNSIGNED_BYTE,result);
+    require(!glGetError() && result[0][0]<70 && result[15][0]==255 &&
+            result[7*16+3][0]==255 && result[7*16+3][2]==0,"Fog and selection compositing");
     std::puts("PASS: yellow selection follows stencil without filling the unit or wrapping.");
   } else if (std::string(argv[3])=="--ocean124" || std::string(argv[3])=="--ocean33" ||
              std::string(argv[3])=="--tracks") {
@@ -457,6 +482,28 @@ int main(int argc, char** argv) {
             glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X+f,0,GL_RGBA16F,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,black);
           view[53]=1;
           require(render(0)[40]<first[40],"Reflected cubemap was ignored");
+          GLuint layers[2]{};
+          glGenTextures(2,layers);
+          const uint8_t red[]={255,0,0,255}, crest[]={0,0,255,255};
+          for (unsigned i=0;i<2;++i) {
+            glActiveTexture(GL_TEXTURE6+i);
+            glBindTexture(GL_TEXTURE_2D,layers[i]);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+            glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,i ? crest : red);
+            const auto c=4*(90+i*3);
+            bank[c+3]=bank[c+7]=.5f;
+            bank[c+11]=1;
+          }
+          const auto calm=render(0);
+          view[55]=1;
+          require(render(0)[40]>calm[40]+60,"Mirror image missing");
+          view[55]=2;
+          require(render(0)[41]>calm[41]+50,"Wake foam missing");
+          view[55]=3;
+          bank[90*4+3]=bank[93*4+3]=1.1f;
+          require(render(0)==calm,"Offscreen water layers wrapped around");
+          view[55]=0;
           // Use the Switch viewport convention. A red object above the
           // waterline should reflect downwards only when its depth matches.
           glClipControl(GL_UPPER_LEFT,GL_ZERO_TO_ONE);
@@ -663,10 +710,14 @@ int main(int argc, char** argv) {
     glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,textures[1],0);
     require(glCheckFramebufferStatus(GL_FRAMEBUFFER)==GL_FRAMEBUFFER_COMPLETE,"Effects target");
     glBindTexture(GL_TEXTURE_2D,textures[0]);
-    const uint8_t source[]={0,0,0,0, 128,0,0,128, 255,255,255,255};
+    const bool wake=std::string(argv[2]).find("wake.frag")!=std::string::npos;
+    const uint8_t source[]={0,0,0,uint8_t(caster || wake ? 0 : 255), 128,0,0,128, 255,255,255,255};
     glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,3,1,0,GL_RGBA,GL_UNSIGNED_BYTE,source);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D,textures[0]);
+    glActiveTexture(GL_TEXTURE0);
     glViewport(0,0,3,1);
     glDisable(GL_DITHER);
     if (caster) {
@@ -678,6 +729,14 @@ int main(int argc, char** argv) {
       require(glGetError()==GL_NO_ERROR && depth[0]==(solid ? .25f : 1.f) && depth[1]==.25f && depth[2]==.25f,
               "Light depth or foliage alpha mask");
       std::puts(solid ? "PASS: solid caster ignores diffuse alpha." : "PASS: caster Z/W and transparent foliage in the floating-point light target.");
+    } else if (wake) {
+      glClearColor(0,0,0,0);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glDrawArrays(GL_TRIANGLES,0,9);
+      uint8_t result[12]{};
+      glReadPixels(0,0,3,1,GL_RGBA,GL_UNSIGNED_BYTE,result);
+      require(!glGetError() && !result[0] && result[4]==128 && result[10]==255 && !result[11],
+              "Wake displacement and foam channels");
     } else {
       glEnable(GL_BLEND);
       for (bool additive:{true,false}) {
@@ -693,6 +752,25 @@ int main(int argc, char** argv) {
                 "Effect padding replaced the background");
         require(std::abs(result[4]-(additive ? 64 : 32))<=1 &&
                 std::abs(result[6]-(additive ? 128 : 64))<=1,"Wrong effect tint or opacity");
+      }
+      if (std::string(argv[2]).find("particle.frag")!=std::string::npos ||
+          std::string(argv[2]).find("distort.frag")!=std::string::npos) {
+        // Mix a red frame with a distinct green frame. An opaque black
+        // margin in either frame should contribute zero coverage.
+        glDisable(GL_BLEND);
+        glActiveTexture(GL_TEXTURE1);
+        GLuint next{};
+        glGenTextures(1,&next);
+        glBindTexture(GL_TEXTURE_2D,next);
+        const uint8_t green[]={0,128,0,128};
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,green);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        glDrawArrays(GL_TRIANGLES,0,9);
+        uint8_t result[12]{};
+        glReadPixels(0,0,3,1,GL_RGBA,GL_UNSIGNED_BYTE,result);
+        require(!glGetError() && result[1]==64 && result[3]==64 && result[4]==32 &&
+                result[5]==64 && result[7]==128,"Particle frame blending or black matte");
       }
       std::printf("PASS: %s black padding, tinted additive fire and alpha blending.\n",argv[2]);
     }

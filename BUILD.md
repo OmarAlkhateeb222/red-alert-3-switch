@@ -1,4 +1,4 @@
-# Building 0.26.3 on Windows
+# Building 0.26.4 on Windows
 
 The supported path for this fork is [build.py](build.py). Run it from the repository root in **PowerShell**. It builds a private NRO and matching data folder. Nothing is uploaded or written to your Switch.
 
@@ -44,7 +44,7 @@ The local build used devkitA64 GCC 16.2.0, libnx 4.12.0, deko3D 0.5.0, uam 1.1.0
 
 ## 2. Prepare the build folder
 
-The commands below build the 0.26.3 water and model rendering test. To build the version tested in Vladivostok, run `git switch --detach a266c7f` inside the freshly cloned repository before setup.
+The commands below build 0.26.4. To reproduce the previous Vladivostok build, run `git switch --detach c672613` inside the freshly cloned repository before setup.
 
 In PowerShell, adjust paths as needed. Keep all original inputs and the work folder outside the Git checkout. Use a **dedicated, initially empty** work folder.
 

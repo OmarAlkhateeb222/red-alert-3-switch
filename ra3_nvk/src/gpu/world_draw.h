@@ -1,5 +1,6 @@
 #pragma once
 #include "ui_draw.h"
+#include "scene_maps.h"
 #include "terrain_mesh.h"
 #include <string>
 #include <string_view>
@@ -10,7 +11,11 @@ namespace xe=rex::graphics::xenos;
 namespace reg=rex::graphics::reg;
 using screen::Registers;
 constexpr unsigned shadowSize=1024;
-enum class Pass { Surface, Ground, Detail, Shadow, Infantry, Team, Water, Tracks, Sprite, Trail, Flash, Particle, Distort, Beam, Direct };
+enum class Pass { Surface, Ground, Detail, Shadow, Infantry, Team, Water, Tracks, Sprite, Trail, Flash, Particle, Distort, Wake, Beam, Direct };
+constexpr unsigned oceanTarget=512;
+constexpr unsigned oceanResolution=256;
+constexpr uint64_t wakePixel=0x92A494E228E10548ull;
+constexpr uint64_t underwaterPixel=0x0A72A6FF07568180ull;
 constexpr uint64_t tracksVertex=0x8B85C82194E92CDFull;
 constexpr uint64_t spritePixel=0x1E377F6A4E930920ull;
 constexpr uint64_t oceanPixel=0x2A319919875061EDull;
@@ -65,7 +70,8 @@ struct Material {
   bool water() const { return pass==Pass::Water; }
   bool beam() const { return pass==Pass::Beam; }
   bool translated() const { return beam() || pass==Pass::Direct; }
-  bool strips() const { return water() || pass==Pass::Tracks || translated(); }
+  bool strips() const { return water() || pass==Pass::Tracks || pass==Pass::Wake || translated(); }
+  bool reflects() const { return pass==Pass::Surface || pass==Pass::Team || pass==Pass::Infantry; }
 };
 inline std::optional<Material> material(uint64_t ps,uint64_t vs=0) {
   // Both track pixels are shared: one with particles, one with boot images.
@@ -93,6 +99,10 @@ inline std::optional<Material> material(uint64_t ps,uint64_t vs=0) {
     case 0xFDB04BDA9791E827ull: case 0x6E30F1CF74416B19ull: // LaserAlpha
     case 0xE254776EDA8ED657ull: return Material{0,Pass::Beam,false,3}; // Stream
     case oceanPixel: return Material{1,Pass::Water};
+    case wakePixel: return Material{0,Pass::Wake};
+    // Underwater uses t0 for the water ramp. Its animated sprite and tint
+    // are at t1 and o7, matching the distortion variant's interpolators.
+    case underwaterPixel: return Material{1,Pass::Distort};
     case 0x610D2213ECA43CC1ull: return Material{1,Pass::Ground};
     case 0x2EE1747267F9623Full:
     case 0x0F53DF9BFC8FB2D9ull:
@@ -214,18 +224,19 @@ struct LightHistory {
     // Consume the successful base draw here, before resetting frame state.
     if (!allow || !ground || !valid) remaining=0;
     else if (reuse()) --remaining;
-    else remaining=busy ? 3 : 2;
+    else remaining=busy ? 5 : 2;
     ground=rendered=false;
     valid=reuse();
     return valid;
   }
 };
 
-inline std::optional<frame::State> camera(const Registers& regs,Pass pass=Pass::Surface) {
+inline std::optional<frame::State> camera(const Registers& regs,Pass pass=Pass::Surface,bool mirror=false) {
   using namespace rex::graphics;
   const auto limit=regs.Get<reg::PA_SC_WINDOW_SCISSOR_BR>();
-  const unsigned width=pass==Pass::Shadow ? shadowSize : screen::width;
-  const unsigned height=pass==Pass::Shadow ? shadowSize : screen::height;
+  const bool auxiliary=mirror || pass==Pass::Wake;
+  const unsigned width=auxiliary ? oceanTarget : pass==Pass::Shadow ? shadowSize : screen::width;
+  const unsigned height=auxiliary ? oceanTarget : pass==Pass::Shadow ? shadowSize : screen::height;
   if (limit.br_x!=width || limit.br_y!=height) return {};
   auto state=ui::state(regs,width,height);
   if (!state) return {};
@@ -267,6 +278,23 @@ inline std::optional<frame::State> camera(const Registers& regs,Pass pass=Pass::
   state->raster.depthWrite=!effect && (depth.z_write_enable ||
       (!depth.z_enable && pass!=Pass::Detail && state->raster.blend==RasterOptions::Blend::Replace));
   if (effect && !depth.z_enable) state->raster.depthFunc=7;
+  if (pass>=Pass::Sprite && pass<=Pass::Distort && state->raster.blend==RasterOptions::Blend::Replace)
+    state->raster.blend=RasterOptions::Blend::Straight;
+  if (auxiliary) {
+    auto& r=state->raster;
+    const auto right=(r.x+r.width+1)/2,bottom=(r.y+r.height+1)/2;
+    r.x/=2; r.y/=2; r.width=right-r.x; r.height=bottom-r.y;
+    r.stencilWrite=0;
+    r.writeMask=15;
+    r.cull=RasterOptions::Cull::None;
+    if (!mirror) {
+      r.blend=RasterOptions::Blend::Additive;
+      r.depthWrite=false;
+      r.depthFunc=7;
+      r.strip=regs.Get<reg::VGT_DRAW_INITIATOR>().prim_type==xe::PrimitiveType::kTriangleStrip;
+    }
+    return state;
+  }
   if (pass==Pass::Water || pass==Pass::Tracks || pass==Pass::Beam || pass==Pass::Direct) {
     const auto draw=regs.Get<reg::VGT_DRAW_INITIATOR>();
     auto& raster=state->raster;

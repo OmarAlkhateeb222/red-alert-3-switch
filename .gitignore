@@ -100,6 +100,7 @@ __pycache__/
 !/ra3_nvk/src/gpu/screen_draw.h
 !/ra3_nvk/src/gpu/ui_draw.h
 !/ra3_nvk/src/gpu/world_draw.h
+!/ra3_nvk/src/gpu/scene_maps.h
 !/ra3_nvk/src/gpu/live_batch.h
 !/ra3_nvk/src/gpu/shaders/movie.frag
 !/ra3_nvk/src/gpu/shaders/outline.frag

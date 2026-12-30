@@ -20,6 +20,14 @@ layout(binding=3) uniform sampler2D floorZ;
 layout(binding=4) uniform sampler2D shadows;
 #ifdef WATER_SKY
 layout(binding=5) uniform samplerCube environment;
+layout(binding=6) uniform sampler2D mirrorMap;
+layout(binding=7) uniform sampler2D wakeMap;
+layout(location=6) in vec3 mirrorUV;
+layout(location=7) in vec3 wakeUV;
+
+bool inside(vec3 p) {
+    return p.z>1e-6 && all(greaterThanEqual(p.xy,vec2(0.))) && all(lessThanEqual(p.xy,p.zz));
+}
 
 // Reflect visible geometry from the existing pre-water snapshot. Project
 // the view ray mirrored about the water plane instead of flipping the
@@ -66,6 +74,14 @@ void main() {
 #ifdef WATER_DETAIL
     vec3 n=texture(ripples,waves.xy).rgb+texture(ripples,waves.zw).rgb-1.;
     normal=normalize(vec3(n.xy+.025*swell,max(.15,n.z+.01)));
+#endif
+    float wake=0.;
+#ifdef WATER_SKY
+    if (water.w>=2. && inside(wakeUV)) {
+        vec3 trail=textureLod(wakeMap,wakeUV.xy/wakeUV.z,0.).rgb;
+        wake=clamp(trail.b+.36*max(trail.r,trail.g),0.,1.);
+        normal=normalize(normal+vec3(.32*(trail.r-trail.g),.13*wake*swell.y,0.));
+    }
 #endif
     vec3 toEye=eye.xyz-surface;
     vec3 v=toEye.z>1. && dot(toEye,toEye)<1e12 ? normalize(toEye) : vec3(0.,-.6,.8);
@@ -115,8 +131,18 @@ void main() {
     vec3 env=clamp(texture(environment,r).rgb,0.,8.);
     vec3 shine=env*env*sun*(.055+1.8*(1.-facing));
     vec3 lit=sea+(1.-sea)*shine/(1.+shine);
-    vec4 local=localReflection(screen,size,toEye.z,normal.xy);
-    lit=mix(lit,local.rgb,local.a*(.18+.37*(1.-facing)));
+    if ((int(water.w)&1)!=0) {
+        if (inside(mirrorUV)) {
+            vec2 uv=mirrorUV.xy/mirrorUV.z+.021*normal.xy;
+            vec4 image=textureLod(mirrorMap,clamp(uv,0.,1.),0.);
+            float coverage=clamp(max(image.a,max(image.r,max(image.g,image.b))),0.,1.);
+            lit=mix(lit,image.rgb,coverage*(.43+.28*(1.-facing)));
+        }
+    } else {
+        vec4 local=localReflection(screen,size,toEye.z,normal.xy);
+        lit=mix(lit,local.rgb,local.a*(.18+.37*(1.-facing)));
+    }
+    foam=max(foam,wake*(.76+.18*swell.x));
 #else
     float glint=pow(max(0.,dot(r,normalize(vec3(.32,.53,.79)))),92.);
     float fresnel=.12+.72*(1.-facing)*(1.-facing);

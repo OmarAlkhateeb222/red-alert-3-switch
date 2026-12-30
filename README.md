@@ -8,12 +8,17 @@ I finally got Red Alert 3 running on my Switch! I used GPT-6.3 Astra with extra-
 
 **I reached Vladivostok on Switch.** I finished the first two Soviet missions and started building a base on the island in mission 3. The cutscene after mission 2 played in sync in my 0.26.2 test. The tutorials are playable, the commander video appears beside the minimap, and the cages around Natasha and the War Bears are visible. I haven't finished testing mission 3 or the rest of the campaign.
 
-The main branch builds **0.26.3** for testing water reflections and model rendering. Water now picks up more light from the map's sky and can reflect nearby objects visible on screen. The renderer can reuse more models between draws. Switch performance for this build still needs measuring. The [0.26.2 source](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/a266c7f12bf40baf3366db6561b669eb30a3337fa1fd665344a3c53a37d09e5c) is the version I tested in Vladivostok.
+The main branch builds **0.26.4** for testing in Vladivostok. The renderer now processes the game's separate reflection and wake draws, shades areas outside your army's vision and blends explosion frames from separate textures. Under sustained load it updates shadows and reflections less frequently. The visual changes and frame rate still need testing on Switch.
+
+On [0.26.3](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/c672613f72cec34a3aac25a6c83d39111af39af0fa139d9062408455bca1515f) the shoreline looked right, but I couldn't see local reflections or ship wakes. Some explosions had black squares. Fog of war hid units without darkening the ground.
 
 **Switch performance at 1280×720**
 
 | Scene | Average FPS | Sample |
 | --- | ---: | ---: |
+| Vladivostok, 0.26.3 | 22.16 | 7,080 gameplay frames |
+| Vladivostok with infantry, 0.26.3 | 21.74 | 6,300 frames within the same run |
+| Vladivostok with electrical bolts, 0.26.3 | 20.81 | 2,700 frames within the same run |
 | Vladivostok, 0.26.2 | 24.13 | 9,360 gameplay frames |
 | Vladivostok with infantry, 0.26.2 | 22.88 | 6,060 frames within the same run |
 | Vladivostok with electrical bolts, 0.26.2 | 21.66 | 1,800 frames within the same run |
@@ -22,7 +27,7 @@ The main branch builds **0.26.3** for testing water reflections and model render
 | Krasna-45, 0.26.0 | 28.55 | 4,680 gameplay frames |
 | Krasna-45, 0.25.0 | 24.90 | 11,760 gameplay frames |
 
-The Vladivostok run had a median of 24.51 FPS across 156 intervals of 60 frames. Only 15 intervals reached 29 FPS or higher. Each subset includes intervals with at least one draw of that type. These samples overlap, and other factors like army size and camera angle also affect performance.
+The 0.26.3 run had a median of 22.05 FPS over 118 intervals of 60 frames. None reached 29 FPS. The infantry and electrical bolt samples count intervals with at least one such draw and can overlap. The two runs covered different parts of the mission, with electrical bolts in 45 of 118 intervals on 0.26.3 and 30 of 156 on 0.26.2. They aren't a controlled benchmark.
 
 This project builds on [Fishnoop/ra3-nx](https://github.com/Fishnoop/ra3-nx). It translates Xbox 360 PowerPC code to ARM64 ahead of time using ReXGlue and renders with deko3D. This fork adds its own renderer, settings overlay, Windows build tools and tests. Its version numbers are independent of upstream.
 

@@ -31,6 +31,12 @@ class DekoIndexedProcessor final : public IndexedDrawProcessor {
   uint32_t uploads=0,lightUpdates=0,infantry=0,colored=0,maskMisses=0;
   world::LightHistory light;
   world::Outlines outlines;
+  world::WaterView mirror,wakes;
+  world::Visibility fog;
+  LiveTexture shroud;
+  std::vector<uint32_t> visibility,uploadedVisibility;
+  bool fogReady=false,fogChecked=false;
+  uint32_t fogFrames=0,mirrorDraws=0,wakeDraws=0,waterMirrors=0,waterWakes=0,underwater=0;
   uint32_t marks=0,highlightTests=0,outlined=0,reflected=0;
   void compositeOutlines();
   world::Pacing pacing;

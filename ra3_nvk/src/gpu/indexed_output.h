@@ -40,7 +40,7 @@ class IndexedOutput {
   bool RetireTexture(const LiveTexture& texture);
   bool PresentUi(bool gameplay);
   uint32_t Pipelined() const;
-  bool Outline(const world::Outlines& selection);
+  bool Outline(const world::Outlines& selection,const world::Visibility& fog,LiveTexture* shroud);
   bool HasFast(uint32_t id) const;
   bool Draw(IndexedStream& stream,uint32_t id,const rex::graphics::RegisterFile& regs,const IndexedUpload& src);
   bool Present(std::span<const uint32_t> rgba,uint32_t w,uint32_t h,

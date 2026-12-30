@@ -272,7 +272,7 @@ int main(int argc,char** argv) {
     assert(!adaptive.busy);
     world::LightHistory reuse;
     reuse.ground=reuse.valid=reuse.rendered=true;
-    assert(reuse.advance(true,true) && reuse.remaining==3);
+    assert(reuse.advance(true,true) && reuse.remaining==5);
     assert(!reuse.advance(false,true));
   }
 
@@ -682,6 +682,59 @@ int main(int argc,char** argv) {
   assert(water && water->water() && water->texture==1 && !water->effect());
   const auto sea=world::camera(regs,water->pass);
   assert(sea && sea->raster.depthWrite && sea->raster.depthFunc==6 && sea->raster.blend==Blend::Straight);
+  {
+    auto local=regs;
+    auto particle=world::material(world::underwaterPixel);
+    assert(particle && particle->texture==1 && particle->pass==world::Pass::Distort);
+    assert(world::material(world::wakePixel)->pass==world::Pass::Wake);
+    assert(!world::camera(local,world::Pass::Wake));
+    local[XE_GPU_REG_RB_BLENDCONTROL0]=1;
+    assert(world::camera(local,world::Pass::Particle)->raster.blend==Blend::Straight);
+    local[XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR]=512|(512<<16);
+    local[XE_GPU_REG_PA_SC_SCREEN_SCISSOR_TL]=0;
+    local[XE_GPU_REG_PA_CL_VPORT_XSCALE]=std::bit_cast<unsigned>(256.f);
+    local[XE_GPU_REG_PA_CL_VPORT_YSCALE]=std::bit_cast<unsigned>(-256.f);
+    const auto wake=world::camera(local,world::Pass::Wake);
+    assert(wake && wake->raster.width==256 && !wake->raster.depthWrite && wake->raster.blend==Blend::Additive);
+    assert(!world::camera(local,world::Pass::Surface));
+    assert(world::camera(local,world::Pass::Surface,true));
+    world::WaterView view;
+    world::Bank bank{};
+    auto set=[&](unsigned r,unsigned j,float v){bank[4*r+j]=std::bit_cast<uint32_t>(v);};
+    auto state=*sea;
+    state.system={1,1,-1,0,0,0,1};
+    set(28,0,.5f); set(29,1,1); set(31,3,1);
+    assert(view.project(bank,state,true) && view.rows[0]==.25f && view.rows[5]==-.5f);
+    set(119,0,1); set(120,1,1); set(121,3,1); set(122,2,-1);
+    assert(!view.project(bank,state,false));
+    set(122,2,1);
+    assert(view.project(bank,state,false));
+    view.ready=view.seen=true;
+    assert(view.supply(bank,90) && world::constant(bank,92,2)==1);
+    view.advance(true);
+    assert(view.reuse==2 && !view.supply(bank,90));
+    view.advance(true);
+    assert(!view.ready && !view.reuse);
+    world::Visibility fog;
+    assert(!fog.projection(bank,state));
+    set(11,0,.01f); set(11,1,.02f); set(11,2,10.f); set(11,3,20.f);
+    assert(fog.projection(bank,state));
+    // World (2,1,4) maps to (.5,.25,.75) after reversed depth.
+    auto dot=[&](unsigned n) { auto p=fog.rows.data()+n*4; return p[0]*.5f+p[1]*.25f+p[2]*.75f+p[3]; };
+    assert(std::abs(dot(0)/dot(2)-.12f)<1e-5f && std::abs(dot(1)/dot(2)-.42f)<1e-5f);
+    set(122,2,0);
+    assert(!fog.projection(bank,state));
+    auto tf=descriptor(16,16,addr,Format::k_8);
+    tf.pitch=1; tf.tiled=0; tf.endianness=xe::Endian::kNone;
+    std::vector<uint32_t> pixels;
+    std::fill_n(data.begin()+addr,512,0);
+    assert(!world::visibilityPixels(tf,read,pixels));
+    data[addr+32+5]=192;
+    assert(world::visibilityPixels(tf,read,pixels) && pixels[5]==0xc000u);
+    std::fill_n(data.begin()+addr,512,255);
+    assert(!world::visibilityPixels(tf,read,pixels));
+    std::puts("PASS: ocean cameras and retirement, underwater routing, visibility pitch and reversed depth.");
+  }
   for (auto control:{0x400u,8u,0x706u}) {
     regs[XE_GPU_REG_RB_BLENDCONTROL0]=control;
     const auto mark=world::camera(regs,world::Pass::Tracks);

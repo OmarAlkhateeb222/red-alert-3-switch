@@ -159,6 +159,11 @@ void main() {
                            ("A09D15C344237F6B","A485E7DB21092E79","--tint")):
             subprocess.run([gpu,host/f"shader_{vs}.gvert.glsl",host/f"shader_{ps}.frag.glsl",mode],
                            check=True,timeout=20)
+        # Check the game layouts as well as the controlled particle inputs.
+        for key,name in (("E44DA09CD83C42F9","wake"),("D9C4F3EF1A4CDE9F","distort"),
+                         ("0C29BD1BC8443945","distort"),("603EBC253F6DDC97","particle")):
+            subprocess.run([gpu,host/f"shader_{key}.gvert.glsl",fragments[name],"--link"],
+                           check=True,timeout=20)
         for ocean in world_effects.ocean_vertices(Path(temp),args.effects/"runtime-depth/romfs/shaders"):
             mode="--ocean124" if "949B771EE8BB41AF" in ocean.name else "--ocean33"
             for name in ("water","water_detail","water_coast","water_sky"):
@@ -199,12 +204,12 @@ void main() {
         subprocess.run([gpu,vertex,detail,"--detail"],check=True,timeout=20)
         for name in ("infantry","team"):
             subprocess.run([gpu,vertex,fragments[name],"--"+name],check=True,timeout=20)
-        for kind,location in (("shadow",1),("sprite",1),("flash",3),("trail",2),("particle",6),("distort",7)):
+        for kind,location in (("shadow",1),("sprite",1),("flash",3),("trail",2),("particle",6),("distort",7),("wake",1)):
             extra="layout(location=1) out vec4 maskUV;" if kind=="flash" else ""
             assign="maskUV=vec4(5.0/6.0,0.5,0,0);" if kind=="flash" else ""
             if kind in ("particle","distort"):
                 extra="layout(location=3) out vec4 nextFrame;"
-                assign="nextFrame=uv;"
+                assign="nextFrame=vec4(uv.xy,0.5,0.0);"
             vertex.write_text(f"""#version 460
 layout(location=0) out vec4 uv;
 layout(location={location}) out vec4 value;

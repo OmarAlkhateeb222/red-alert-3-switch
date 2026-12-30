@@ -114,6 +114,11 @@ bool DekoIndexedProcessor::SetupContext() {
   waterDraws=waterFallbacks=trackDraws=0;
   bolts=lasers=lines=beamFallbacks=beamMisses=0;
   marks=highlightTests=outlined=reflected=0;
+  fogFrames=mirrorDraws=wakeDraws=waterMirrors=waterWakes=underwater=0;
+  fogReady=fogChecked=false;
+  mirror=wakes={};
+  visibility.clear();
+  uploadedVisibility.clear();
   outlines={};
   pending.reset();
   opened=output.Open(programs,stream);
@@ -138,6 +143,7 @@ void DekoIndexedProcessor::ShutdownContext() {
   output.Flush();
   for (auto& atlas:atlases) atlas={};
   for (auto& plane:insetTextures) plane={};
+  shroud={};
   grids={};
   meshes={};
   stream.close();
@@ -145,8 +151,12 @@ void DekoIndexedProcessor::ShutdownContext() {
 }
 
 void DekoIndexedProcessor::compositeOutlines() {
-  if (!haveWorld || !outlines.ready()) return;
-  if (output.Outline(outlines)) ++outlined;
+  if (!haveWorld || !(outlines.ready() || fogReady)) return;
+  if (output.Outline(outlines,fog,fogReady ? &shroud : nullptr)) {
+    outlined+=outlines.ready();
+    fogFrames+=fogReady;
+  }
+  fogReady=false;
   outlines={};
 }
 
@@ -161,6 +171,19 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   uint32_t id=0;
   // LiveBatch copies the input before returning. Retain vector capacity.
   auto& src=scratch;
+  const auto window=regs.Get<screen::reg::PA_SC_WINDOW_SCISSOR_BR>();
+  const bool reflect=material && material->reflects() &&
+                     window.br_x==world::oceanTarget && window.br_y==world::oceanTarget;
+  const bool wake=material && material->pass==world::Pass::Wake;
+  auto& view=wake ? wakes : mirror;
+  if (reflect) {
+    // Skip unrelated 512-square cameras before decoding or copying a model.
+    const unsigned base=regs.Get<screen::reg::SQ_VS_CONST>().base;
+    if (base>256) return "water-camera";
+    const auto z=regs.Get<float>(rex::graphics::XE_GPU_REG_SHADER_CONSTANT_000_X+4*(base+122)+2);
+    if (!(z>.001f && z<1.1f)) return "water-camera";
+    if (mirror.reuse) { mirror.seen=true; return "hidden"; }
+  }
   if (material) {
     using View=overlay::SceneView;
     if ((scene==View::NoEffects && material->effect()) ||
@@ -168,8 +191,9 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
         (scene==View::GroundOnly && !(material->pass==world::Pass::Ground)) ||
         (scene==View::NoDetails && material->overlay()) ||
         (scene==View::NoFoliage && (material->cutout || pixelKey_==0xF4CDD1BFDF1562D9ull))) return "hidden";
-    state=world::camera(regs,material->pass);
+    state=world::camera(regs,material->pass,reflect);
     if (!state) return "offscreen";
+    if (reflect && !state->raster.writeMask) return "hidden";
     if (scene==View::DoubleSided) state->raster.cull=RasterOptions::Cull::None;
     if (scene==View::NoGroundDepth && material->terrain()) state->raster.depthWrite=false;
     auto found=layouts.find(vertexKey_);
@@ -206,6 +230,38 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     if (!ui::geometry(regs,native,read,src,material->effect() || ocean,material->translated(),
                       material->strips(),material->beam())) return "mesh";
     if (material->terrain() || (ocean && light.reuse())) light.terrain(src.vertexConstants);
+    if ((reflect || wake) && !view.ready && !view.project(src.vertexConstants,*state,wake))
+      return "water-camera";
+    if (ocean) {
+      const bool reflectedView=mirror.supply(src.vertexConstants,90);
+      const bool turbulence=wakes.supply(src.vertexConstants,93);
+      state->system[55]=float(unsigned(reflectedView)+2*unsigned(turbulence));
+    }
+    if (native.tileGrid && !fogChecked) {
+      fogChecked=true;
+      auto tf=regs.GetTextureFetch(3);
+      const bool valid=fog.projection(src.vertexConstants,*state);
+      if (valid && world::visibilityPixels(tf,read,visibility)) {
+        if (shroud.storage && shroud.source.descriptor.dword_2!=tf.dword_2) {
+          if (!output.RetireTexture(shroud)) return "shroud-retire";
+          shroud.storage={};
+          uploadedVisibility.clear();
+        }
+        tf.format=screen::Format::k_8;
+        shroud.source.descriptor=tf;
+        // The game can hold one visibility map for several presentations.
+        // Skip the upload and GPU barrier only for exactly matching pixels.
+        if (shroud.storage && uploadedVisibility==visibility) fogReady=true;
+        else if (output.Upload(shroud,visibility,true)) {
+          visibility.swap(uploadedVisibility);
+          fogReady=true;
+        } else uploadedVisibility.clear();
+      }
+      if (worldFrames==0 || worldFrames==320 || worldFrames==1500)
+        std::fprintf(stderr,"[RA3 fog] map=%ux%u fmt=%u camera=%u ready=%u\n",
+                     tf.size_2d.width+1u,tf.size_2d.height+1u,unsigned(regs.GetTextureFetch(3).format),
+                     unsigned(valid),unsigned(fogReady));
+    }
     if (native.tileGrid && !reportedGrid) {
       const auto c=[&](unsigned n,unsigned lane){return std::bit_cast<float>(src.vertexConstants[4*n+lane]);};
       std::fprintf(stderr,"[RA3 grid] first=%u span=%u c86=%g,%g c108=%g,%g c127=%g z=%g,%g func=%u write=%u\n",
@@ -262,8 +318,9 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   }
   // Colour-disabled draws push and pop clip shapes in the Render2D stream.
   if (!material) ui::stencil(regs,state->raster);
-  if (state->raster.writeMask) haveWriteMask=true;
-  else if (state->raster.uiStencil) {
+  if (state->raster.writeMask) {
+    if (!reflect && !wake) haveWriteMask=true;
+  } else if (state->raster.uiStencil) {
     if (!state->raster.stencilWrite || !(state->raster.stencilPass || state->raster.stencilFail)) {
       ++masked;
       return "masked";
@@ -349,6 +406,12 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   if (team && recolor) {
     mask=acquire(5,slot);
     if (!mask) ++maskMisses;
+  } else if (material && (material->pass==world::Pass::Particle || material->pass==world::Pass::Distort)) {
+    const auto next=regs.GetTextureFetch(material->texture+1);
+    const auto& current=slot->source.descriptor;
+    if (next.base_address!=current.base_address && next.format==current.format &&
+        next.size_2d.width==current.size_2d.width && next.size_2d.height==current.size_2d.height)
+      mask=acquire(material->texture+1,slot);
   } else if (material && material->translated()) {
     if (material->textures>=2) mask=acquire(1,slot);
     if (material->textures==3 && mask) sky=acquire(2,slot,mask);
@@ -376,7 +439,7 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
           mask ? unsigned(mask->source.descriptor.base_address) : 0u,std::bit_cast<float>(src.vertexConstants[127*4]));
     }
   }
-  const bool inspect=traceLayers && (worldFrames==320 || worldFrames==1500);
+  const bool inspect=!reflect && !wake && traceLayers && (worldFrames==320 || worldFrames==1500);
   if (inspect && material && !material->shadow() && light.ground && !haveDetails && !haveModels && !(material->pass==world::Pass::Ground))
     output.SampleLayer("base",worldFrames);
   if (inspect && material && !material->shadow() && haveDetails && !haveModels && !material->terrain())
@@ -386,7 +449,8 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     sampled=true;
   }
   if (!material) compositeOutlines();
-  if (!output.DrawLayer(id,*state,src,slot,mask,!haveUi,program,material ? &native : nullptr,
+  const bool first=reflect || wake ? !view.ready : !haveUi;
+  if (!output.DrawLayer(id,*state,src,slot,mask,first,program,material ? &native : nullptr,
                        material ? &*material : nullptr,sky,grid,pixelKey_)) {
     output.Flush();
     return "submit";
@@ -395,6 +459,13 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   if (sky) sky->lastBatch=output.Batches();
   ++uiDraws;
   if (beforeUploads==uploads) ++cacheHits;
+  if (reflect || wake) {
+    view.ready=view.seen=true;
+    if (wake) ++wakeDraws;
+    else ++mirrorDraws;
+    return wake ? "wake" : "reflection";
+  }
+  if (pixelKey_==world::underwaterPixel) ++underwater;
   if (material && material->shadow()) {
     if (!light.rendered) ++lightUpdates;
     light.rendered=true;
@@ -428,6 +499,8 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   if (material->water()) {
     haveWorld=true;
     if (sky) ++reflected;
+    if (sky && (unsigned(state->system[55])&1)) ++waterMirrors;
+    if (sky && (unsigned(state->system[55])&2)) ++waterWakes;
     ++waterDraws;
     if (!slot) ++waterFallbacks;
     return slot ? "ocean" : "ocean-fallback";
@@ -608,6 +681,8 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
   if (!presentUi && !(fullMovie ? output.BeforeMovie() : output.Flush())) {
     outlines={};
     light={};
+    mirror=wakes={};
+    fogChecked=fogReady=false;
     pacing.reset();
     output.EndShadowFrame();
     std::fprintf(stderr,"[RA3 boot] batch flush failed\n");
@@ -672,6 +747,10 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
   outlines={};
   haveInfantry=haveDetails=haveModels=false;
   const auto choice=overlay::CurrentScene();
+  if (presentedWorld && choice==scene) mirror.advance(pacing.busy);
+  else mirror={};
+  wakes={};
+  fogChecked=fogReady=false;
   if (!light.advance(ok && haveWorld && choice==scene &&
                      scene!=overlay::SceneView::NoShadows && scene!=overlay::SceneView::FullShadows,pacing.busy))
     output.EndShadowFrame();
@@ -695,6 +774,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  "clip_writes=%u clip_tests=%u pipelined=%u props=%u cliffs=%u "
                  "video=%u changes=%u held_copies_saved=%u busy=%u mesh_hits=%u "
                  "large_hits=%u mesh_misses=%u "
+                 "fog=%u mirror=%u wakes=%u water_mirror=%u water_wakes=%u underwater=%u "
                  "max_us=%llu ge50=%u ge100=%u light_n=%u light_us=%llu other_n=%u other_us=%llu\n",
                  uiFrames,uiDraws,cacheHits,uiMiss,(unsigned long long)(lastTick ? now-lastTick : 0),
                  grids.hits,insetDraws,insetMisses,gammaDraws,marks,highlightTests,outlined,reflected,
@@ -705,6 +785,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  clipWrites,clipTests,output.Pipelined(),propDraws,cliffDraws,
                  movies,movieChanges,heldCopies,unsigned(pacing.busy),meshes.hits,
                  meshes.largeHits,meshes.misses,
+                 fogFrames,mirrorDraws,wakeDraws,waterMirrors,waterWakes,underwater,
                  (unsigned long long)w.longest,w.over50,w.over100,w.lights,(unsigned long long)w.lightUs,
                  w.others,(unsigned long long)w.otherUs);
     if (n>0 && size_t(n)<sizeof(row)) {

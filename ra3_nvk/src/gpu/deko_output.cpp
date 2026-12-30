@@ -41,6 +41,9 @@ struct IndexedOutput::Context {
   dk::UniqueMemBlock sceneStorage,floorStorage;
   dk::Image scene,floor;
   dk::ImageDescriptor sceneView{},floorView{};
+  dk::UniqueMemBlock mirrorStorage,mirrorZStorage,wakeStorage;
+  dk::Image mirror,mirrorZ,wakes;
+  dk::ImageDescriptor mirrorView{},wakeView{};
   bool snapshotReady=false,reportedOcean=false;
   dk::UniqueMemBlock clipStorage;
   dk::Image clip;
@@ -91,7 +94,7 @@ struct IndexedOutput::Context {
     if (!waterCoast.load(device,std::string(directory)+"water_coast.frag.dksh",1) ||
         !waterSky.load(device,std::string(directory)+"water_sky.frag.dksh",1)) return false;
     constexpr const char* passes[]={"surface","terrain","terrain_overlay","shadow","infantry","team","water","tracks","sprite",
-                                    "trail","flash","particle","distort","beam"};
+                                    "trail","flash","particle","distort","wake","beam"};
     static_assert(std::size(passes)==size_t(world::Pass::Direct));
     for (size_t i=0;i<std::size(passes);++i)
       if (!worldPixels[i].load(device,std::string(directory)+passes[i]+".frag.dksh",1)) return false;
@@ -138,6 +141,27 @@ struct IndexedOutput::Context {
         !allocate(floorStorage,floor,floorView,DkImageFormat_Z24S8)) return false;
     snapshotReady=batch.snapshot(target,depth,scene,floor);
     return snapshotReady;
+  }
+  bool prepareWaterView(bool wake) {
+    auto allocate=[&](dk::UniqueMemBlock& storage,dk::Image& image,DkImageFormat format) {
+      if (storage) return true;
+      dk::ImageLayout layout;
+      dk::ImageLayoutMaker(device).setDimensions(world::oceanResolution,world::oceanResolution)
+          .setFormat(format).setFlags(DkImageFlags_UsageRender).initialize(layout);
+      storage=dk::MemBlockMaker(device,Presentation::aligned(layout.getSize())).setFlags(imageFlags).create();
+      if (!storage) return false;
+      image.initialize(layout,storage,0);
+      return true;
+    };
+    if (wake) {
+      if (!allocate(wakeStorage,wakes,DkImageFormat_RGBA8_Unorm)) return false;
+      wakeView.initialize(dk::ImageView(wakes));
+    } else {
+      if (!allocate(mirrorStorage,mirror,DkImageFormat_RGBA8_Unorm) ||
+          !allocate(mirrorZStorage,mirrorZ,DkImageFormat_Z24S8)) return false;
+      mirrorView.initialize(dk::ImageView(mirror));
+    }
+    return true;
   }
   bool prepareLight() {
     constexpr unsigned size=world::shadowSize;
@@ -310,6 +334,18 @@ bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const Indexe
   if (!Healthy() || !src.fetch || !ctx->batch.open(ctx->device,ctx->queue)) return false;
   if (!program && (!id || id>ctx->count || !ctx->programs[id-1].generic)) return false;
   using Clear=TranslatedDraw::Clear;
+  if (material && program && state.target.width==world::oceanTarget &&
+      state.target.height==world::oceanTarget && (material->reflects() || material->pass==world::Pass::Wake)) {
+    const bool wake=material->pass==world::Pass::Wake;
+    if (!atlas || !declaration || !ctx->prepareWaterView(wake)) return false;
+    auto system=state.system;
+    if (material->pass==world::Pass::Team) system[11]=mask ? 1.f : 0.f;
+    const auto& pixel=ctx->worldPixels[size_t(material->pass)];
+    return ctx->batch.submit(src,{program->vertex,pixel,wake ? ctx->wakes : ctx->mirror,
+      world::oceanResolution,world::oceanResolution,system,state.raster,wake ? nullptr : &ctx->mirrorZ},
+      atlas,declaration,first ? (wake ? Clear::Color : Clear::ColorDepth) : Clear::None,
+      mask ? &mask->descriptor : nullptr);
+  }
   if (program && material && material->shadow()) {
     if (!declaration || (!ctx->lightReady && !ctx->prepareLight())) return false;
     const auto& pixel=material->solidShadow() ? ctx->solidShadow : ctx->worldPixels[size_t(material->pass)];
@@ -363,7 +399,7 @@ bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const Indexe
     const auto* pixel=material->pass==world::Pass::Direct ? nullptr : &ctx->worldPixels[size_t(material->pass)];
     auto system=state.system;
     const dk::ImageDescriptor* second=nullptr;
-    const dk::ImageDescriptor* extras[4]{};
+    const dk::ImageDescriptor* extras[6]{};
     unsigned extraCount=0;
     if (material->translated()) {
       // Use the packaged translation, including the game's noise map,
@@ -396,13 +432,19 @@ bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const Indexe
         extras[1]=&ctx->floorView;
         extras[2]=ctx->lightReady ? &ctx->lightView : &atlas->descriptor;
         extraCount=3;
-        if (sky) extras[extraCount++]=&sky->descriptor;
+        if (sky) {
+          extras[extraCount++]=&sky->descriptor;
+          extras[extraCount++]=(unsigned(system[55])&1) ? &ctx->mirrorView : &ctx->sceneView;
+          extras[extraCount++]=(unsigned(system[55])&2) ? &ctx->wakeView : &ctx->sceneView;
+        }
       }
       if (!ctx->reportedOcean) {
         std::fprintf(stderr,"[RA3 ocean] scene=%u foam=%u sky=%u shadows=%u\n",
-            unsigned(extraCount!=0),unsigned(mask!=nullptr),unsigned(extraCount==4),unsigned(ctx->lightReady));
+            unsigned(extraCount!=0),unsigned(mask!=nullptr),unsigned(extraCount==6),unsigned(ctx->lightReady));
         ctx->reportedOcean=true;
       }
+    } else if (material->pass==world::Pass::Particle || material->pass==world::Pass::Distort) {
+      second=mask ? &mask->descriptor : &atlas->descriptor;
     } else if (material->pass==world::Pass::Team) {
       system[11]=mask ? 1.f : 0.f;
       second=mask ? &mask->descriptor : &atlas->descriptor;
@@ -421,11 +463,11 @@ bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const Indexe
                            atlas,nullptr,uiClear,nullptr,{},{},pixelKey!=screen::bootPixel));
 }
 
-bool IndexedOutput::Outline(const world::Outlines& selection) {
+bool IndexedOutput::Outline(const world::Outlines& selection,const world::Visibility& fog,LiveTexture* shroud) {
   return Healthy() && ctx->outlineReady && ctx->depthKey && ctx->current &&
          ctx->depthKey->width==width && ctx->depthKey->height==height &&
          ctx->current->width==width && ctx->current->height==height &&
-         ctx->batch.outline(ctx->target,ctx->depth,ctx->outlineVertex,ctx->outlinePixel,selection);
+         ctx->batch.outline(ctx->target,ctx->depth,ctx->outlineVertex,ctx->outlinePixel,selection,fog,shroud);
 }
 
 bool IndexedOutput::PresentUi(bool gameplay) {

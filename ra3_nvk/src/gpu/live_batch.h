@@ -179,15 +179,24 @@ class LiveBatch {
   // The stencil attachment becomes read-only for this draw. Keep the
   // silhouette in the existing list, before HUD geometry can cover it.
   bool outline(const dk::Image& target,const dk::Image& z,const Program& vertex,
-               const Program& pixel,const world::Outlines& selection) {
-    if (!begin(sizeof(selection.palette))) return false;
+               const Program& pixel,const world::Outlines& selection,const world::Visibility& fog,LiveTexture* shroud) {
+    if (!begin(align(sizeof(selection.palette))+256)) return false;
     uiOnly=false;
     const auto colors=put(selection.palette.data(),sizeof(selection.palette));
+    auto rows=fog.rows;
+    rows[12]=selection.ready() ? 1.f : 0.f;
+    rows[13]=shroud ? 1.f : 0.f;
+    const auto camera=put(rows.data(),sizeof(rows));
     dk::ImageDescriptor ids{};
     ids.initialize(dk::ImageView(z).setDsSource(DkDsSource_Stencil));
     auto* base=static_cast<uint8_t*>(data.getCpuAddr());
     const auto imageIndex=draws*Table::images;
     std::memcpy(base+imageIndex*sizeof(ids),&ids,sizeof(ids));
+    dk::ImageDescriptor sceneDepth{};
+    sceneDepth.initialize(dk::ImageView(z));
+    std::memcpy(base+(imageIndex+1)*sizeof(ids),&sceneDepth,sizeof(ids));
+    std::memcpy(base+(imageIndex+2)*sizeof(ids),shroud ? &shroud->descriptor : &sceneDepth,sizeof(ids));
+    if (shroud) shroud->lastBatch=submissions;
     dk::ImageView dst(target);
     cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image|DkInvalidateFlags_Descriptors);
     cmd.bindRenderTargets({&dst});
@@ -196,14 +205,17 @@ class LiveBatch {
     cmd.bindRasterizerState(dk::RasterizerState{}.setCullMode(DkFace_None));
     cmd.bindDepthStencilState(dk::DepthStencilState{}.setDepthTestEnable(false).setDepthWriteEnable(false));
     cmd.bindColorWriteState(dk::ColorWriteState{});
-    cmd.bindColorState(dk::ColorState{});
+    cmd.bindColorState(dk::ColorState{}.setBlendEnable(0,true));
+    cmd.bindBlendStates(0,{dk::BlendState{}.setFactors(DkBlendFactor_SrcAlpha,DkBlendFactor_InvSrcAlpha,
+                                                     DkBlendFactor_Zero,DkBlendFactor_One)});
     cmd.bindVtxAttribState(nullptr);
     cmd.bindVtxBufferState(nullptr);
     cmd.bindImageDescriptorSet(data.getGpuAddr(),Table::images*Table::count);
     cmd.bindSamplerDescriptorSet(data.getGpuAddr()+samplerOffset,Table::samplers);
     cmd.bindShaders(DkStageFlag_GraphicsMask,{&vertex.shader,&pixel.shader});
-    cmd.bindUniformBuffers(DkStage_Fragment,0,{colors});
-    cmd.bindTextures(DkStage_Fragment,0,{dkMakeTextureHandle(imageIndex,9)});
+    cmd.bindUniformBuffers(DkStage_Fragment,0,{colors,camera});
+    cmd.bindTextures(DkStage_Fragment,0,{dkMakeTextureHandle(imageIndex,9),dkMakeTextureHandle(imageIndex+1,9),
+                                         dkMakeTextureHandle(imageIndex+2,0)});
     cmd.draw(DkPrimitive_Triangles,3,1,0,0);
     color=depth=nullptr;
     ++draws;
@@ -279,7 +291,7 @@ class LiveBatch {
               std::span<const dk::ImageDescriptor* const> extra={},
               std::span<const uint32_t> grid={},bool pixelBank=false,
               const LiveTexture* aux1=nullptr,const LiveTexture* aux2=nullptr) {
-    if (!extra.empty() && (!second || (extra.size()!=1 && extra.size()!=3 && extra.size()!=4))) return false;
+    if (!extra.empty() && (!second || (extra.size()!=1 && extra.size()!=3 && extra.size()!=6))) return false;
     auto* mesh=decl ? decl->cached : nullptr;
     const auto vertices=grid.empty() ? std::span<const uint32_t>(mesh ? mesh->packed : src.vertices) : grid;
     if (!src.fetch || vertices.empty() || src.indices.empty() ||

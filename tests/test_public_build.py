@@ -50,6 +50,13 @@ class PublicBuildTests(unittest.TestCase):
         rows=list(scene_perf.intervals(report(60)+meshes(120)+meshes(180)))
         self.assertNotIn("large_hits",rows[0][2])
         self.assertEqual([rows[1][2][k] for k in scene_perf.MESH],[120,180])
+        def maps(n):
+            rows=report(n)
+            rows[-1]+="".join(f" {k}={i*n}" for i,k in enumerate(scene_perf.MAPS,1))
+            return rows
+        rows=list(scene_perf.intervals(maps(60)+maps(120)+report(180)))
+        self.assertEqual([rows[0][2][k] for k in scene_perf.MAPS],[60,120,180,240,300,360])
+        self.assertNotIn("fog",rows[1][2])
 
     def test_movie_windows(self):
         def row(n,changes):

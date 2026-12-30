@@ -29,7 +29,7 @@ def generate(folder):
         dest.write_text(f"{version}\n#define {name.upper()}\n{body}")
         paths[name] = dest
     version, body = (SOURCE / "effect.frag").read_text().split("\n", 1)
-    for name in ("tracks", "sprite", "trail", "flash", "particle", "distort"):
+    for name in ("tracks", "sprite", "trail", "flash", "particle", "distort", "wake"):
         dest = folder / (name + ".frag")
         dest.write_text(f"{version}\n#define {name.upper()}\n{body}")
         paths[name] = dest

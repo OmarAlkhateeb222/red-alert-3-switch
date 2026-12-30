@@ -13,6 +13,8 @@ layout(location=2) out vec3 surface;
 layout(location=3) out vec4 lightClip;
 layout(location=4) flat out vec2 projection;
 layout(location=5) flat out vec3 vertical;
+layout(location=6) out vec3 mirrorUV;
+layout(location=7) out vec3 wakeUV;
 
 float pick(vec4 v,int s) { return s<4 ? v[s] : float(s-4); }
 void main() {
@@ -22,6 +24,10 @@ void main() {
     vec4 world=vec4(dot(c[PATCH_BASE].xy,p)+c[PATCH_BASE].w,
                     dot(c[PATCH_BASE+1].xy,p)+c[PATCH_BASE+1].w,
                     dot(c[PATCH_BASE+2].xy,p)+c[PATCH_BASE+2].w,1.);
+    // The host supplies the two auxiliary cameras in otherwise unused
+    // constants. Sample both on the undisturbed plane across patch seams.
+    mirrorUV=vec3(dot(c[90],world),dot(c[91],world),dot(c[92],world));
+    wakeUV=vec3(dot(c[93],world),dot(c[94],world),dot(c[95],world));
     float t=water.x;
     // Small continuous swells in place of the unavailable displacement pass.
     // Keep them in world space so adjacent ocean patches share the same edge.

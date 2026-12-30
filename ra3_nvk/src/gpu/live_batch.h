@@ -288,7 +288,7 @@ class LiveBatch {
         (!tex && second) || (tex && !tex->storage)) return false;
     const unsigned vb=vertices.size_bytes(), ib=src.indices.size()*2;
     if (!begin(align(vb)+align(ib)+4096+768+(pixelBank ? 4096 : 0))) return false;
-    if (decl || dst.depth) uiOnly=false;
+    if (decl || (dst.depth && !dst.raster.uiLayer)) uiOnly=false;
     const auto imageSet=data.getGpuAddr(),samplerSet=imageSet+samplerOffset;
     if (tex) {
       auto* base=static_cast<uint8_t*>(data.getCpuAddr());

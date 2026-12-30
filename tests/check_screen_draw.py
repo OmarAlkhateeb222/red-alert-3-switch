@@ -134,7 +134,9 @@ with TemporaryDirectory(dir="out") as temp:
             for ps in programs:
                 subprocess.run([gpu,host/f"shader_{vs}.gvert.glsl",host/f"shader_{ps}.frag.glsl","--link"],
                                check=True,timeout=20,stdout=subprocess.DEVNULL)
-        for vs,ps in (("8D5DE92FF5278D72","terrain_overlay"),("CD065F57506D25CD","terrain_overlay"),
+        for vs,ps in (("D85C096D95238F1A","surface"),("82D0AA304F327235","surface"),
+                      ("4733044FA3C3F137","shadow"),
+                      ("8D5DE92FF5278D72","terrain_overlay"),("CD065F57506D25CD","terrain_overlay"),
                       ("D85C096D95238F1A","team"),("01DD9183C1EEACEB","flash")):
             subprocess.run([gpu,host/f"shader_{vs}.gvert.glsl",fragments[ps],"--link"],
                            check=True,timeout=20,stdout=subprocess.DEVNULL)

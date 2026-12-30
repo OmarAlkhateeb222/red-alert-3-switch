@@ -328,7 +328,9 @@ bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const Indexe
   if (!ctx->current) return false;
   const dk::Image* uiDepth=nullptr;
   auto uiClear=first ? Clear::Color : Clear::None;
-  if (!material && state.raster.uiStencil) {
+  // Leave the UI attachment bound across ordinary text and icon draws.
+  // Only masked draws test it. No depth test or target switch per label.
+  if (state.raster.uiLayer && (state.raster.uiStencil || ctx->clipStarted)) {
     if (!ctx->prepareClip()) return false;
     uiDepth=&ctx->clip;
     if (!ctx->clipStarted) uiClear=first ? Clear::ColorDepth : Clear::Depth;
@@ -440,7 +442,7 @@ bool IndexedOutput::PresentUi(bool gameplay) {
   if (!ctx->begin()) { ctx->queue.waitIdle(); return false; }
   ctx->presentation.draw(ctx->cmd,slot,ctx->target,ctx->buffers[slot]);
   ctx->queue.submitCommands(ctx->cmd.finishList());
-  const bool overlap=gameplay && ctx->batch.deferFrame();
+  const bool overlap=(gameplay || ctx->clipStarted) && ctx->batch.deferFrame();
   ctx->queue.presentImage(ctx->chain,slot);
   if (!overlap) ctx->queue.waitIdle();
   return ctx->healthy();

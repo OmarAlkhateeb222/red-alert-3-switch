@@ -86,6 +86,7 @@ bool DekoIndexedProcessor::SetupContext() {
   repeats=padding=movieChanges=heldCopies=0;
   masked=details=0;
   clipWrites=clipTests=0;
+  propDraws=cliffDraws=0;
   rejectedGrids=0;
   light={};
   pacing={};
@@ -410,6 +411,8 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   if (movie) { ++insetDraws; return "inset"; }
   if (!material && pixelKey_==ui::gammaPixel) ++gammaDraws;
   if (!material) return "ui";
+  propDraws+=pixelKey_==world::normalMappedPixel;
+  cliffDraws+=pixelKey_==world::terrainObjectPixel;
   if (material->beam()) {
     ++effects;
     if (pixelKey_==0x46AF263D2218EAF7ull || pixelKey_==0x155F139ECD1FF2A4ull) ++bolts;
@@ -519,7 +522,12 @@ bool DekoIndexedProcessor::CaptureScreen(rex::graphics::xenos::PrimitiveType pri
   } else if (strips) result=triangles ? "pending" : "primitive";
   else return false;
   if (!captured && pending.source==screen::Source::None) {
-    if (beam) ++beamMisses;
+    // Reflection and resolve operations can retain the prior pixel shader.
+    // Count only actual scene draws as missing visible weapon effects.
+    if (beam && triangles) {
+      const auto window=regs.Get<screen::reg::PA_SC_WINDOW_SCISSOR_BR>();
+      if (window.br_x==screen::width && window.br_y==screen::height) ++beamMisses;
+    }
     logSkip(result,unsigned(primitive));
   }
   if (!traceLayers && !strips) return captured;
@@ -684,7 +692,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  "[RA3 scene] frames=%u terrain=%u models=%u batches=%u padding=%u repeats=%u masked=%u details=%u bad_grid=%u effects=%u shadow=%u water=%u fallback=%u tracks=%u\n"
                  "[RA3 perf] uploads=%u lights=%u infantry=%u recolor=%u missing_masks=%u "
                  "bolts=%u lasers=%u lines=%u beam_fallback=%u beam_miss=%u "
-                 "clip_writes=%u clip_tests=%u pipelined=%u "
+                 "clip_writes=%u clip_tests=%u pipelined=%u props=%u cliffs=%u "
                  "video=%u changes=%u held_copies_saved=%u busy=%u mesh_hits=%u "
                  "max_us=%llu ge50=%u ge100=%u light_n=%u light_us=%llu other_n=%u other_us=%llu\n",
                  uiFrames,uiDraws,cacheHits,uiMiss,(unsigned long long)(lastTick ? now-lastTick : 0),
@@ -693,7 +701,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  waterDraws,waterFallbacks,trackDraws,
                  uploads,lightUpdates,infantry,colored,maskMisses,
                  bolts,lasers,lines,beamFallbacks,beamMisses,
-                 clipWrites,clipTests,output.Pipelined(),
+                 clipWrites,clipTests,output.Pipelined(),propDraws,cliffDraws,
                  movies,movieChanges,heldCopies,unsigned(pacing.busy),meshes.hits,
                  (unsigned long long)w.longest,w.over50,w.over100,w.lights,(unsigned long long)w.lightUs,
                  w.others,(unsigned long long)w.otherUs);

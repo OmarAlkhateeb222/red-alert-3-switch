@@ -131,6 +131,15 @@ int main(int argc, char** argv) {
   shot("out/overlay-bindings.png",1920,1080);
   assert(send(B) && !IsOpen() && saved==1 && last.gameLanguage=="spanish");
   assert(send(B) && send(0) && !send(0) && !ra3_menu_picture(1280,720,&changed));
+  // The Xbox campaign uses the left bumper plus D-pad for ally orders.
+  // The settings overlay must release those chords after it closes.
+  for (auto direction:{Up,Down,Left,Right}) {
+    uint16_t chord=LB|direction;
+    int16_t neutral[4]{};
+    assert(!send(chord) && !send(0));
+    Remap(&chord,nullptr,nullptr,neutral);
+    assert(chord==(LB|direction));
+  }
   assert(Init(last,data,save,argv[1]));
   assert(CurrentScene()==SceneView::All);
   assert(ra3_setting_handheld_540p() && ra3_setting_1080p() && ra3_setting_fxaa());

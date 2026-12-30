@@ -24,6 +24,7 @@ class DekoIndexedProcessor final : public IndexedDrawProcessor {
   uint32_t repeats=0,padding=0,movieChanges=0,heldCopies=0;
   uint32_t masked=0,details=0;
   uint32_t clipWrites=0,clipTests=0;
+  uint32_t propDraws=0,cliffDraws=0;
   uint32_t rejectedGrids=0,effects=0,shadowDraws=0;
   uint32_t waterDraws=0,waterFallbacks=0,trackDraws=0;
   uint32_t bolts=0,lasers=0,lines=0,beamFallbacks=0,beamMisses=0;

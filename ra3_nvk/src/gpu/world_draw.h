@@ -16,6 +16,8 @@ constexpr uint64_t spritePixel=0x1E377F6A4E930920ull;
 constexpr uint64_t oceanPixel=0x2A319919875061EDull;
 constexpr uint64_t oceanVertex=0x949B771EE8BB41AFull;
 constexpr uint64_t oceanNoFetch=0xCE973FA0556DCC08ull;
+constexpr uint64_t normalMappedPixel=0xFE6FAA91ADC60734ull;
+constexpr uint64_t terrainObjectPixel=0x3C18898F6C54249Aull;
 // The game marks visible geometry first, then draws stencil-equal fullscreen
 // triangles for friendly, hostile and allied highlights. Zero is the clear value.
 struct Outlines {
@@ -95,6 +97,10 @@ inline std::optional<Material> material(uint64_t ps,uint64_t vs=0) {
     case 0x2EE1747267F9623Full:
     case 0x0F53DF9BFC8FB2D9ull:
     case 0xB05A92D369E8BE80ull: return Material{1,Pass::Detail};
+    // NormalMapped (including the Krasna-45 cage bars) fetches diffuse
+    // from t2 and normals from t3. The animated door uses ObjectsGeneric.
+    case normalMappedPixel: return Material{2,Pass::Surface};
+    case terrainObjectPixel: // Cliff meshes have regular vertices, unlike terrain tiles.
     case 0xA0CDAD8AA3948378ull: // ObjectsGenericLightmap, base colour
     case 0x2C3E3B600FB91512ull:
     case 0xFEBF3A9B4291D94Full:
@@ -107,6 +113,7 @@ inline std::optional<Material> material(uint64_t ps,uint64_t vs=0) {
     case 0x29669192E5A0D8EFull: return Material{1,Pass::Surface};
     case 0x2B89EC2F5584DDA0ull: return Material{1,Pass::Surface,true};
     // The light pass emits Z/W in interpolator 1. Foliage needs an alpha mask.
+    case 0xD6122803D724FB48ull: // ObjectsTerrain samples t0 alpha before writing o1.x.
     case 0x6FBC5E77FC385756ull: return Material{0,Pass::Shadow,true};
     case 0xD38A4D72B8D19AEBull:
     case 0xEBEAFBBD97E2FBA3ull:

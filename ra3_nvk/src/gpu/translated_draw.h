@@ -92,7 +92,7 @@ struct TranslatedDraw {
     cmd.bindRasterizerState(dk::RasterizerState{}.setCullMode(cull)
                             .setFrontFace(sc.clockwise ? DkFrontFace_CW : DkFrontFace_CCW));
     dk::DepthStencilState depthState{};
-    depthState.setDepthTestEnable(depth!=nullptr && !sc.uiStencil).setDepthWriteEnable(sc.depthWrite)
+    depthState.setDepthTestEnable(depth!=nullptr && !sc.uiLayer).setDepthWriteEnable(sc.depthWrite)
               .setDepthCompareOp(compare[sc.depthFunc]);
     if (depth && (sc.uiStencil || sc.stencilWrite)) {
       constexpr DkStencilOp ops[]={DkStencilOp_Keep,DkStencilOp_Zero,DkStencilOp_Replace,DkStencilOp_Incr,

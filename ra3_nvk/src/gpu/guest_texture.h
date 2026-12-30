@@ -61,7 +61,9 @@ template<class Read>
 std::expected<std::vector<uint32_t>,const char*> decode(const xe::xe_gpu_texture_fetch_t& tf,Read&& read,
                                                        bool keepBlocks=false) {
   const auto format=tf.format;
-  const bool raw=format==xe::TextureFormat::k_8_8_8_8;
+  const bool rgba4=format==xe::TextureFormat::k_4_4_4_4;
+  const bool raw=format==xe::TextureFormat::k_8_8_8_8 || rgba4;
+  if (rgba4 && keepBlocks) return std::unexpected("Packed RGBA4 needs expansion");
   if (!raw && format!=xe::TextureFormat::k_DXT1 && format!=xe::TextureFormat::k_DXT2_3 &&
       format!=xe::TextureFormat::k_DXT4_5) return std::unexpected("Unsupported texture format");
   const uint32_t width=tf.size_2d.width+1, height=tf.size_2d.height+1;
@@ -72,7 +74,7 @@ std::expected<std::vector<uint32_t>,const char*> decode(const xe::xe_gpu_texture
   const auto base=util::GetGuestTextureLayout(tf.dimension,tf.pitch,width,height,1,tf.tiled,
                                                format,tf.packed_mips,true,0).base;
   const uint32_t blockWidth=raw ? 1 : 4;
-  const uint32_t bytes=raw ? 4 : format==xe::TextureFormat::k_DXT1 ? 8 : 16;
+  const uint32_t bytes=rgba4 ? 2 : raw ? 4 : format==xe::TextureFormat::k_DXT1 ? 8 : 16;
   const uint32_t pitch=base.row_pitch_bytes/bytes;
   uint32_t x0=0,y0=0,z0=0;
   if (tf.packed_mips && util::GetPackedMipLevel(width,height)==0)
@@ -92,6 +94,18 @@ std::expected<std::vector<uint32_t>,const char*> decode(const xe::xe_gpu_texture
           ? uint32_t(util::GetTiledOffset2D(bx,by,pitch,std::countr_zero(bytes)))
           : by*base.row_pitch_bytes+bx*bytes;
       if (offset>src.size() || bytes>src.size()-offset) return std::unexpected("Short texture block");
+      if (rgba4) {
+        // Byte order applies to a pair of 16-bit pixels, even in tiled
+        // storage. Expand each nibble before screen::color applies BGRA.
+        constexpr unsigned flip[]={0,1,3,2};
+        const unsigned lane=flip[unsigned(tf.endianness)];
+        const unsigned lo=offset^lane,hi=(offset+1)^lane;
+        if (lo>=src.size() || hi>=src.size()) return std::unexpected("Short RGBA4 pair");
+        const unsigned v=std::to_integer<unsigned>(src[lo])|(std::to_integer<unsigned>(src[hi])<<8);
+        const unsigned expanded=(v&15)|((v&0xf0)<<4)|((v&0xf00)<<8)|((v&0xf000u)<<12);
+        out[y*width+x]=expanded*17u;
+        continue;
+      }
       uint32_t words[4];
       std::memcpy(words,src.data()+offset,bytes);
       for (unsigned i=0;i<bytes/4;++i) words[i]=xe::GpuSwap(words[i],tf.endianness);

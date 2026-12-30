@@ -318,6 +318,35 @@ int main(int argc,char** argv) {
   std::fill(data.begin(),data.end(),0);
   ui::Atlas cache;
   IndexedUpload batch{};
+  {
+    const auto bars=world::material(0xFE6FAA91ADC60734ull);
+    const auto cliffs=world::material(0x3C18898F6C54249Aull);
+    assert(bars && bars->pass==world::Pass::Surface && bars->texture==2);
+    assert(cliffs && cliffs->pass==world::Pass::Surface && cliffs->texture==3);
+    const auto caster=world::material(0xD6122803D724FB48ull);
+    assert(caster && caster->shadow() && caster->cutout && caster->texture==0);
+    // The same BC3 atlas is shared by the normal-mapped cage and the gate.
+    auto atlas=std::bit_cast<Fetch>(std::array<uint32_t,6>{0x82000002,addr|0x54,0x001fe0ff,0xd10,0x140,0x10a00});
+    assert(cache.prepare(atlas,read,batch,false,true) && batch.rgba.size()*4==65536);
+    assert(cache.prepare(atlas,read,batch,true,true) && batch.rgba.empty());
+    std::puts("PASS: cage, cliff and caster bindings, shared 256x256 BC3 props atlas.");
+  }
+  {
+    auto mask=descriptor(128,128,addr,Format::k_4_4_4_4);
+    mask.swizzle=XE_GPU_MAKE_TEXTURE_SWIZZLE(B,G,R,A);
+    for (bool tiled:{false,true}) for (unsigned endian=0;endian<4;++endian) {
+      mask.tiled=tiled;
+      mask.endianness=xe::Endian(endian);
+      const unsigned word=xe::GpuSwap(0x1234abcdu,mask.endianness);
+      const unsigned offset=tiled ? texture::util::GetTiledOffset2D(66,125,128,1) : (125*128+66)*2;
+      std::memcpy(data.data()+addr+offset,&word,4);
+      assert(cache.prepare(mask,read,batch,false));
+      assert(batch.rgba[125*128+66]==0xaaddccbbu && batch.rgba[125*128+67]==0x11443322u);
+      assert(cache.prepare(mask,read,batch,true) && batch.rgba.empty());
+      assert(!cache.prepare(mask,[&](uint32_t a,size_t n){return read(a,n-1);},batch,false));
+    }
+    std::puts("PASS: 128x128 BGRA4444 laser masks, linear and tiled, all four byte orders.");
+  }
   for (unsigned n:{0u,1u,63u,64u,65u,255u,256u,511u,4096u}) {
     std::vector<std::byte> a(n+1),b(n+3);
     assert(ui::equalBytes(a.data()+1,b.data()+3,n));
@@ -402,7 +431,7 @@ int main(int argc,char** argv) {
   assert(clip.stencilPass==4);
   regs[XE_GPU_REG_RB_DEPTHCONTROL]=0;
   ui::stencil(regs,clip);
-  assert(!clip.uiStencil && !clip.stencilWrite);
+  assert(clip.uiLayer && !clip.uiStencil && !clip.stencilWrite);
   std::puts("PASS: UI stencil push, clipped colour, pop and disabled state.");
   regs[XE_GPU_REG_RB_COLOR_MASK]=7;
   assert(ui::state(regs)->raster.writeMask==7);
@@ -578,6 +607,7 @@ int main(int argc,char** argv) {
     regs=saved;
   }
   auto worldState=world::camera(regs);
+  assert(worldState && !worldState->raster.uiLayer);
   assert(worldState && worldState->raster.depthWrite && worldState->raster.depthFunc==3);
   regs[XE_GPU_REG_RB_DEPTHCONTROL]=0x708766;
   assert(world::camera(regs)->raster.depthFunc==6 && world::camera(regs)->raster.depthWrite);

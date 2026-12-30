@@ -53,6 +53,15 @@ class PublicBuildTests(unittest.TestCase):
         self.assertEqual(list(scene_perf.movies(lines)), [(2400,120,57,63),(1200,60,0,60)])
         self.assertEqual(list(scene_perf.movies(row(5,3)+row(65,31)[:2])), [])
 
+    def test_ui_windows(self):
+        def row(n,world=0,video=0):
+            return [f"[RA3 layers] frames={n} draws={n*90} interval_ms=2700",
+                    f"[RA3 scene] frames={world}", f"[RA3 perf] video={video}"]
+        lines=row(0)+row(60)+row(120,5)+row(180,5,1)+row(185,5,1)+row(245,5,1)
+        self.assertEqual(list(scene_perf.ui_windows(lines)),[(60,2700,5400),(245,2700,5400)])
+        self.assertEqual(list(scene_perf.ui_windows(row(0)+row(10)[:1]+row(60))),[])
+        self.assertEqual(list(scene_perf.ui_windows(row(0)+["[RA3 view] scene=1"]+row(60))),[])
+
     def test_shuffled_units(self):
         with TemporaryDirectory() as temp:
             folder = Path(temp)

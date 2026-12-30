@@ -10,6 +10,36 @@ COAST = ("water", "fallback", "tracks")
 RENDER = ("grid_hits", "insets", "inset_miss", "gamma")
 DETAIL = ("marks", "highlight_tests", "outlines", "sky", "mesh_hits")
 EFFECTS = ("bolts", "lasers", "lines", "beam_fallback", "beam_miss", "clip_writes", "clip_tests", "pipelined")
+SCENERY = ("props", "cliffs")
+
+
+def ui_windows(lines):
+    """Report UI-only intervals without guessing which menu or loading page was visible."""
+    previous = current = None
+    for line in lines:
+        match = re.search(r"\[RA3 (view|layers|scene|perf)\] (.*)", line)
+        if not match:
+            continue
+        kind, data = match.groups()
+        values = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)\b", data)}
+        if kind == "view":
+            previous = current = None
+        elif kind == "layers":
+            if current is not None:
+                previous = None
+            current = values
+        elif kind == "scene" and current is not None:
+            current["world"] = values.get("frames")
+        elif kind == "perf" and current is not None:
+            current["video"] = values.get("video")
+            if any(current.get(k) is None for k in ("frames", "draws", "world", "video", "interval_ms")):
+                current = previous = None
+                continue
+            if (previous and current["frames"]-previous["frames"] == 60 and current["interval_ms"] and
+                    current["world"] == previous["world"] and current["video"] == previous["video"] and
+                    current["draws"] >= previous["draws"]):
+                yield current["frames"], current["interval_ms"], current["draws"]-previous["draws"]
+            previous, current = current, None
 
 
 def movies(lines):
@@ -92,7 +122,7 @@ def intervals(lines):
                         coast = {k: current[k]-previous[k] for k in COAST}
                         if coast["fallback"] <= coast["water"]:
                             delta.update(coast)
-                    for group in (RENDER, DETAIL, EFFECTS):
+                    for group in (RENDER, DETAIL, EFFECTS, SCENERY):
                         if all(k in previous and k in current and current[k]>=previous[k] for k in group):
                             delta.update((k, current[k]-previous[k]) for k in group)
                     yield mode, current["ms"], delta
@@ -124,7 +154,7 @@ def summarize(path, segments=False):
         if coast:
             print(f"    draws in {len(coast)} intervals  water={sum(d['water'] for d in coast)}  "
                   f"of which fallback={sum(d['fallback'] for d in coast)}  tracks={sum(d['tracks'] for d in coast)}")
-        for group in (RENDER, DETAIL, EFFECTS):
+        for group in (RENDER, DETAIL, EFFECTS, SCENERY):
             subset = [d for _, d in samples if group[0] in d]
             if subset:
                 print(f"    in {len(subset)} intervals  " +
@@ -143,13 +173,20 @@ def summarize(path, segments=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--movies", action="store_true", help="Report full-screen movie cadence only (0.25.0+)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--movies", action="store_true", help="Report full-screen movie cadence only (0.25.0+)")
+    mode.add_argument("--ui", action="store_true", help="List complete UI-only intervals including loading pages")
     parser.add_argument("--segments", action="store_true",
                         help="Separate gameplay stretches divided by a full 60-swap break")
     parser.add_argument("logs", type=Path, nargs="+")
     args = parser.parse_args()
     for log in args.logs:
-        if args.movies:
+        if args.ui:
+            print(log, "UI-only intervals")
+            with log.open(encoding="utf-8", errors="replace") as lines:
+                for frame, ms, draws in ui_windows(lines):
+                    print(f"  end={frame}  draws/frame={draws/60:.1f}  {ms} ms  {60000/ms:.2f} FPS")
+        elif args.movies:
             with log.open(encoding="utf-8", errors="replace") as lines:
                 groups = list(movies(lines))
             print(log, f"complete movie segments={len(groups)}")

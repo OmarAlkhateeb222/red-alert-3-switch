@@ -1,6 +1,6 @@
 # Command & Conquer: Red Alert 3 on Nintendo Switch
 
-**Community port · 0.26.0 test build · Xbox 360 EN/ES · 720p**
+**Community port · 0.26.1 test build · Xbox 360 EN/ES · 720p**
 
 [Install](#installation) · [Build on Windows](BUILD.md) · [Known issues](#known-issues) · [Contribute](CONTRIBUTING.md) · [Credits](THIRD_PARTY.md)
 
@@ -8,16 +8,21 @@ I finally got Red Alert 3 running on my Switch! I used GPT-6.3 Astra with extra-
 
 **Campaign update** — I finished the first Soviet mission on my Switch and played the second, Krasna-45. The commander video appears beside the minimap. In my 0.25.0 playtest, full-screen dialogue stayed in sync.
 
-The main gameplay stretch in that second mission averaged **24.90 FPS** at 1280×720 across 11,760 frames. Only 11 of 196 complete 60-frame intervals reached 29 FPS. Earlier play reached 25–30 FPS in lighter scenes. Performance varies by map, camera position and army size.
+In Krasna-45 on 0.26.0, the main gameplay stretch averaged **28.55 FPS** at 1280×720 over 4,680 frames. The median over 60-frame intervals was 29.23 FPS, with 44 of 78 intervals reaching 29 FPS. A longer run on 0.25.0 averaged 24.90 FPS over 11,760 frames. Camera position, unit counts and combat differed between runs.
 
-**What to test in 0.26.0**
+The main menu felt slower in 0.26.0. Busy UI samples averaged 21.68 FPS across 300 frames, down from 29.87 FPS across 360 frames in 0.25.0. These samples measure frame delivery. Input latency was not measured.
 
+**What to test in 0.26.1**
+
+- Leave the main menu open for 15 seconds and move between items. The renderer now keeps the clipping buffer attached between labels and lets the CPU prepare the next menu frame while the GPU finishes drawing.
+- Check the cage walls around Natasha and the War Bears before and after the gates open in Krasna-45. Check nearby cliffs, too. The renderer now draws the base textures for two previously skipped materials. Lighting is approximate. Mission scripts, collisions and AI are unchanged.
+- Check Natasha's targeting line. The renderer now reads the 16-bit mask used by the laser effect.
 - In the Krasna-45 briefing, watch the map move. It should stay inside the left panel and leave the objectives and co-commander text readable. The renderer now processes the game's UI stencil masks.
-- Fire a Tesla Trooper at an enemy and use Natasha's air strike. Look for an electrical arc and a targeting line. The renderer now uses the game's translated lightning, laser and line programs. Also check formation previews when ordering units to move.
+- Fire a Tesla Trooper at an enemy and look for an electrical arc. Also check formation previews when ordering units to move.
 - Look for moving foam along shallow shores. This effect uses water depth and the foam texture already available to the Switch water shader.
 - Replay a fight at the same camera angle and army size. The CPU can prepare the next frame while the GPU finishes the current one. Texture comparisons still check every byte. Movie and audio timing are unchanged.
 
-These changes await a Switch playtest. The figures above describe the previous build.
+The 0.26.1 changes still need a Switch playtest.
 
 This project builds on [Fishnoop/ra3-nx](https://github.com/Fishnoop/ra3-nx). It translates Xbox 360 PowerPC code to ARM64 ahead of time using ReXGlue and renders with deko3D. This fork adds its own renderer, settings overlay, Windows build tools and tests. Its version numbers are independent of upstream.
 
@@ -66,6 +71,7 @@ Use the **packaged** `game/default.xex` from the local build. Replacing it with 
 ## Known issues
 
 - Frame rate sometimes drops during fights.
+- Natasha can stay in the enclosure while other allied units move. Reports should mention whether the gate opened and which units were still inside.
 - The briefing map, weapon effects and formation previews need checking on hardware. Some effects still depend on offscreen passes the renderer skips.
 - Selection borders need checking across unit types and factions.
 - Some text colors are wrong or difficult to read.

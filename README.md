@@ -1,14 +1,14 @@
 # Command & Conquer: Red Alert 3 on Nintendo Switch
 
-**Community port · 0.24.0 test build · Xbox 360 EN/ES · 720p**
+**Community port · 0.24.0 · Xbox 360 EN/ES · 720p**
 
 [Install](#installation) · [Build on Windows](BUILD.md) · [Known issues](#known-issues) · [Contribute](CONTRIBUTING.md) · [Credits](THIRD_PARTY.md)
 
 I finally got Red Alert 3 running on my Switch! I used GPT-6.3 Astra with extra-high reasoning to help build and debug this fork. It cost me a lot, lol. Watching the tanks roll across the tutorial map made it worth it.
 
-On my Switch, [0.23.0](https://github.com/OmarAlkhateeb222/red-alert-3-switch/releases/tag/v0.23.0) typically ran at **about 25–30 FPS** at 1280×720. Battles could drop below that range. Results vary by map and mission.
+**Campaign update · 0.24.0** — I finished the first Soviet mission on my Switch! The commander video now appears beside the minimap. The voice and lip movements still drift out of sync.
 
-The **0.24.0 test build** reuses unchanged terrain, cuts GPU waits between passes and adds support for small video overlays, tinted lines and glyph transparency. The desktop checks cover these drawing paths. Switch performance and the appearance of campaign dialogue still need an on-device check.
+The handheld run averaged **21.75 FPS** across 9,900 gameplay frames at 1280×720. The renderer submitted 1,307 commander video draws with no rejected draws in those intervals. Earlier gameplay reached about 25–30 FPS in lighter scenes. Performance varies by map, camera position and army size.
 
 This project builds on [Fishnoop/ra3-nx](https://github.com/Fishnoop/ra3-nx). It translates Xbox 360 PowerPC code to ARM64 ahead of time using ReXGlue and renders with deko3D. This fork adds its own renderer, settings overlay, Windows build tools and tests. Its version numbers are independent of upstream.
 
@@ -57,7 +57,8 @@ Use the **packaged** `game/default.xex` from the local build. Replacing it with 
 ## Known issues
 
 - Frame rate sometimes drops during fights.
-- The small commander video near the minimap can be missing while the voice plays.
+- Commander video can fall out of sync with dialogue.
+- Selected units are missing the yellow outline seen on Xbox 360.
 - Some text colors are wrong or difficult to read.
 - Opening movies can stutter or lose audio sync. The 0.23.0 decoder changes still need timing checks on hardware.
 - Water and reflections are approximations. Full campaign completion and every map remain unverified.

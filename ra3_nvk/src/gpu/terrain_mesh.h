@@ -85,41 +85,92 @@ inline bool expand(std::vector<uint32_t>& words,std::span<const uint16_t> indice
   return true;
 }
 
+// Borrowed until the next cache lookup. Vertices and faces always belong to
+// the same revision, even when a camera move reuses a slot for a new patch.
+struct Patch {
+  std::vector<uint32_t> vertices;
+  std::vector<uint16_t> faces;
+  unsigned slot=0;
+  uint64_t revision=0;
+};
+constexpr unsigned patchCount=96;
+
 // Camera and lighting constants change independently of the tile tables.
 // Cache only the expanded attributes. Match the entire table and topology,
 // including the compacted base, before bypassing validation and expansion.
 class Cache {
   struct Entry {
-    std::vector<uint32_t> table,vertices;
-    std::vector<uint16_t> faces;
+    std::vector<uint32_t> table;
+    Patch patch;
     uint64_t used=0;
     uint32_t origin=0;
   };
-  std::array<Entry,96> entries{};
+  std::array<Entry,patchCount> entries{};
   uint64_t clock=0;
  public:
   unsigned hits=0;
-  std::span<const uint32_t> get(std::span<const uint32_t> table,std::span<const uint16_t> faces) {
+  const Patch* get(std::span<const uint32_t> table,std::span<const uint16_t> faces) {
     if (table.size()!=tableWords || faces.empty() || faces.size()>cells*6) return {};
     Entry* next=&entries.front();
     for (auto& e:entries) {
-      if (e.used && e.origin==table[cellWords] && e.faces.size()==faces.size() &&
+      if (e.used && e.origin==table[cellWords] && e.patch.faces.size()==faces.size() &&
           !std::memcmp(e.table.data(),table.data(),table.size_bytes()) &&
-          !std::memcmp(e.faces.data(),faces.data(),faces.size_bytes())) {
+          !std::memcmp(e.patch.faces.data(),faces.data(),faces.size_bytes())) {
         e.used=++clock;
         ++hits;
-        return e.vertices;
+        return &e.patch;
       }
       if (e.used<next->used) next=&e;
     }
     std::vector<uint32_t> vertices(table.begin(),table.end());
     if (!expand(vertices,faces)) return {};
     next->table.assign(table.begin(),table.end());
-    next->faces.assign(faces.begin(),faces.end());
-    next->vertices=std::move(vertices);
+    next->patch.faces.assign(faces.begin(),faces.end());
+    next->patch.vertices=std::move(vertices);
     next->origin=table[cellWords];
     next->used=++clock;
-    return next->vertices;
+    next->patch.slot=unsigned(next-entries.data());
+    next->patch.revision=next->used;
+    return &next->patch;
+  }
+};
+
+// Each CPU slot has a matching GPU slice. Its lifetime is independent of
+// the CPU entry: eviction must never overwrite a recorded or fenced draw.
+class UploadCache {
+  struct Slice { uint64_t revision=0; uint32_t reader=0; };
+  std::array<Slice,patchCount> slices{};
+ public:
+  static constexpr unsigned vertexBytes=cells*4*sizeof(Vertex);
+  static constexpr unsigned stride=vertexBytes+cells*6*sizeof(uint16_t);
+  static constexpr unsigned storageBytes=patchCount*stride;
+  uint32_t hits=0,uploads=0,bypasses=0;
+  uint64_t savedBytes=0;
+
+  bool bind(const Patch& patch,void* base,uint32_t batch,bool pending) {
+    if (!base || patch.slot>=patchCount || !patch.revision ||
+        patch.vertices.size()>vertexBytes/sizeof(uint32_t) || patch.faces.size()>cells*6) {
+      ++bypasses;
+      return false;
+    }
+    auto& slot=slices[patch.slot];
+    const size_t vb=patch.vertices.size()*sizeof(uint32_t),ib=patch.faces.size()*sizeof(uint16_t);
+    if (slot.revision==patch.revision) {
+      ++hits;
+      savedBytes+=vb+ib;
+    } else {
+      if (slot.revision && (slot.reader==batch || (pending && slot.reader+1==batch))) {
+        ++bypasses;
+        return false;
+      }
+      auto* dest=static_cast<uint8_t*>(base)+patch.slot*stride;
+      std::memcpy(dest,patch.vertices.data(),vb);
+      std::memcpy(dest+vertexBytes,patch.faces.data(),ib);
+      slot.revision=patch.revision;
+      ++uploads;
+    }
+    slot.reader=batch;
+    return true;
   }
 };
 }  // namespace ra3::gpu::terrain

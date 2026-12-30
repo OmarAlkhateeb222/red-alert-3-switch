@@ -43,7 +43,7 @@ def check(elf):
     rng = random.Random(268)
     tests = 0
     for n in (0, 1, 7, 15, 16, 63, 64, 65, 127, 255, 256, 257, 511, 512, 1023,
-              1024, 1025, 4096, 65533, 131072):
+              1024, 1025, 4095, 4096, 4097, 5375, 5376, 5377, 65533, 131072):
         payload = rng.randbytes(n)
         for x, y in [(a+0x20000-n, b+0x20000-n), (a+1, b+7)]:
             if y+n > b+0x20000:
@@ -54,12 +54,19 @@ def check(elf):
             if equal(x, y, n) != 1:
                 raise RuntimeError(f"Rejected matching {n}-byte sources")
             tests += 1
-            offsets = range(n) if n <= 1025 else sorted({0, n-1, n//2, *rng.sample(range(n), 24)})
+            offsets = range(n) if n <= 1025 else sorted({0, 255, 256, 2303, 2304, n-1, n//2,
+                                                        *rng.sample(range(n), 24)})
             for i in offsets:
                 cpu.mem_write(y+i, bytes([payload[i] ^ (1 << (i%8))]))
                 if equal(x, y, n) != 0:
                     raise RuntimeError(f"Missed changed byte {i} of {n}")
                 cpu.mem_write(y+i, payload[i:i+1])
+                tests += 1
+            if n >= 4096:
+                for i in range(256, 2304, 256):
+                    cpu.mem_write(y+i, bytes([payload[i] ^ 128]))
+                if equal(x, y, n) != 0:
+                    raise RuntimeError("Repeated differences cancelled out")
                 tests += 1
     print(f"PASS: {tests} ARM64 comparisons with single-bit edits, odd alignments and guard pages.")
 

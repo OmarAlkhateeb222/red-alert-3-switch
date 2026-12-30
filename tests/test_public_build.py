@@ -57,6 +57,14 @@ class PublicBuildTests(unittest.TestCase):
         rows=list(scene_perf.intervals(maps(60)+maps(120)+report(180)))
         self.assertEqual([rows[0][2][k] for k in scene_perf.MAPS],[60,120,180,240,300,360])
         self.assertNotIn("fog",rows[1][2])
+        def terrain(n, total):
+            rows=report(n)
+            rows[-1]+=f" grid_reuses={n*3} grid_uploads={n} grid_bypasses=0 grid_kib={total}"
+            return rows
+        rows=list(scene_perf.intervals(report(60)+terrain(120,2000)+terrain(180,2512)+terrain(240,100)))
+        self.assertNotIn("grid_reuses",rows[0][2])
+        self.assertEqual([rows[1][2][k] for k in scene_perf.GRID],[180,60,0,512])
+        self.assertNotIn("grid_kib",rows[2][2])
 
     def test_movie_windows(self):
         def row(n,changes):

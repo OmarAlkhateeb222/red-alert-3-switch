@@ -250,21 +250,69 @@ int main(int argc,char** argv) {
     auto reference=table;
     assert(terrain::expand(reference,faces));
     auto first=grids.get(table,faces);
-    assert(std::ranges::equal(first,reference) && grids.hits==0);
-    assert(grids.get(table,faces).data()==first.data() && grids.hits==1);
+    assert(first && first->vertices==reference && grids.hits==0);
+    assert(grids.get(table,faces)==first && grids.hits==1);
     auto invalid=faces;
     invalid.back()=4;
-    assert(grids.get(table,invalid).empty());
+    assert(!grids.get(table,invalid));
     table[terrain::cellWords+1]=0x120000;
     reference=table;
     assert(terrain::expand(reference,faces));
-    assert(std::ranges::equal(grids.get(table,faces),reference) && grids.hits==1);
+    assert(grids.get(table,faces)->vertices==reference && grids.hits==1);
     table.back()=4;
     reference=table;
     assert(terrain::expand(reference,faces));
-    assert(std::ranges::equal(grids.get(table,faces),reference) && grids.hits==1);
-    assert(grids.get(table,{}).empty());
+    assert(grids.get(table,faces)->vertices==reference && grids.hits==1);
+    assert(!grids.get(table,{}));
     std::puts("PASS: terrain reuse rejects changed heights, index topology and compacted bases.");
+  }
+  {
+    terrain::Cache grids;
+    terrain::UploadCache gpu;
+    std::vector<uint8_t> bytes(gpu.storageBytes,0xa5);
+    std::vector<uint32_t> table(terrain::tableWords);
+    std::vector<uint16_t> faces;
+    for (unsigned i=0;i<terrain::cells*4;i+=4)
+      for (unsigned v:{0,1,2,2,3,0}) faces.push_back(uint16_t(i+v));
+    auto check=[&](const terrain::Patch* patch) {
+      auto* p=bytes.data()+patch->slot*gpu.stride;
+      assert(!std::memcmp(p,patch->vertices.data(),patch->vertices.size()*4));
+      assert(!std::memcmp(p+gpu.vertexBytes,patch->faces.data(),patch->faces.size()*2));
+    };
+    // Fill every slice to the end, including the last index in slot 95.
+    for (unsigned i=0;i<terrain::patchCount;++i) {
+      table[terrain::cellWords]=i;
+      auto* patch=grids.get(table,faces);
+      assert(patch && patch->slot==i);
+      assert(gpu.bind(*patch,bytes.data(),0,false));
+      check(patch);
+    }
+    const auto original=bytes;
+    table[terrain::cellWords]=0;
+    auto* hit=grids.get(table,faces);
+    assert(gpu.bind(*hit,bytes.data(),1,true) && gpu.hits==1 && gpu.savedBytes==gpu.stride);
+    // Recycle slot 1 under a fence. Neither the old mesh nor its indices
+    // may change until its last reader retires.
+    std::swap(faces[0],faces[1]);
+    auto* next=grids.get(table,faces);
+    assert(next && next->slot==1 && !gpu.bind(*next,bytes.data(),1,true));
+    assert(!gpu.bind(*next,nullptr,1,false) && bytes==original);
+    assert(gpu.bind(*next,bytes.data(),1,false));
+    check(next);
+    const auto saved=bytes;
+    for (unsigned i=0;i<terrain::patchCount-2;++i) {
+      table[terrain::cellWords]=i+1000;
+      assert(grids.get(table,faces));
+    }
+    table[terrain::cellWords]=2000;
+    next=grids.get(table,faces);
+    assert(next && next->slot==0);
+    assert(!gpu.bind(*next,bytes.data(),1,false));
+    assert(!gpu.bind(*next,bytes.data(),2,true) && bytes==saved);
+    assert(gpu.bind(*next,bytes.data(),2,false));
+    check(next);
+    assert(gpu.bypasses==4 && gpu.uploads==terrain::patchCount+2);
+    std::puts("PASS: terrain vertices and indices survive eviction during recording and in flight.");
   }
   world::Pacing pace;
   {

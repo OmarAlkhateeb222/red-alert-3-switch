@@ -277,8 +277,7 @@ auto* atlasSlot(Slots& slots,uint8_t& hint,const Fetch& tf,bool clean,
   return slot;
 }
 
-// Guest texture addresses can be recycled. Keep exact byte comparisons,
-// with four independent 64-byte comparisons per reduction on ARM64.
+// Guest addresses can be recycled. Compare every byte before reusing a match.
 inline bool equalBytes(const std::byte* a,const std::byte* b,size_t size) {
 #if defined(__aarch64__)
   auto line=[&](unsigned i) {
@@ -290,15 +289,39 @@ inline bool equalBytes(const std::byte* a,const std::byte* b,size_t size) {
     // serial OR dependency spanning all sixteen vectors.
     return vpmaxq_u8(lo,hi);
   };
+  // Reject a changed prefix early. For large matching spans accumulate
+  // differences in NEON and branch on the result once per 2 KiB. OR keeps
+  // even identical differences in multiple blocks from cancelling out.
+  auto group=[&]() {
+    const auto lo=vorrq_u8(line(0),line(64));
+    const auto hi=vorrq_u8(line(128),line(192));
+    return vorrq_u8(lo,hi);
+  };
+  auto prefetch=[&]() {
+    __builtin_prefetch(a+768,0,0);
+    __builtin_prefetch(b+768,0,0);
+    __builtin_prefetch(a+896,0,0);
+    __builtin_prefetch(b+896,0,0);
+  };
+  if (size>=4096) {
+    prefetch();
+    if (vmaxvq_u8(group())) return false;
+    a+=256; b+=256; size-=256;
+    do {
+      uint8x16_t diff{};
+      const auto* end=a+2048;
+      do {
+        prefetch();
+        diff=vorrq_u8(diff,group());
+        a+=256; b+=256;
+      } while (a!=end);
+      if (vmaxvq_u8(diff)) return false;
+      size-=2048;
+    } while (size>=3072);  // Leave at least 1 KiB for the prefetches.
+  }
   for (;size>=256;size-=256,a+=256,b+=256) {
-    if (size>=1024) {
-      __builtin_prefetch(a+768,0,0);
-      __builtin_prefetch(b+768,0,0);
-      __builtin_prefetch(a+896,0,0);
-      __builtin_prefetch(b+896,0,0);
-    }
-    auto lo=vpmaxq_u8(line(0),line(64)),hi=vpmaxq_u8(line(128),line(192));
-    if (vmaxvq_u8(vorrq_u8(lo,hi))) return false;
+    if (size>=1024) prefetch();
+    if (vmaxvq_u8(group())) return false;
   }
   for (;size>=64;size-=64,a+=64,b+=64) if (vmaxvq_u8(line(0))) return false;
 #endif

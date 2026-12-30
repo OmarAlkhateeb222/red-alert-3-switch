@@ -19,6 +19,8 @@ TRANSFERS = ("sampler_reuses", "image_reuses", "direct_kib")
 GEOMETRY = ("index_hits", "index_misses", "index_bypass", "index_kib", "layout_hits", "system_hits",
             "shader_hits", "shader_misses")
 MOTION = ("moving_casters", "moving_frames", "hull_draws")
+GRID = ("grid_reuses", "grid_uploads", "grid_bypasses", "grid_kib")
+COUNTER_GROUPS = (RENDER, DETAIL, EFFECTS, SCENERY, MESH, RESIDENT, MAPS, MOTION, BATCH, TRANSFERS, GEOMETRY, GRID)
 
 
 def ui_windows(lines):
@@ -130,7 +132,7 @@ def intervals(lines):
                         coast = {k: current[k]-previous[k] for k in COAST}
                         if coast["fallback"] <= coast["water"]:
                             delta.update(coast)
-                    for group in (RENDER, DETAIL, EFFECTS, SCENERY, MESH, RESIDENT, MAPS, MOTION, BATCH, TRANSFERS, GEOMETRY):
+                    for group in COUNTER_GROUPS:
                         if all(k in previous and k in current and current[k]>=previous[k] for k in group):
                             delta.update((k, current[k]-previous[k]) for k in group)
                     yield mode, current["ms"], delta
@@ -164,7 +166,7 @@ def summarize(path, segments=False):
         if coast:
             print(f"    draws in {len(coast)} intervals  water={sum(d['water'] for d in coast)}  "
                   f"of which fallback={sum(d['fallback'] for d in coast)}  tracks={sum(d['tracks'] for d in coast)}")
-        for group in (RENDER, DETAIL, EFFECTS, SCENERY, MESH, RESIDENT, MAPS, MOTION, BATCH, TRANSFERS, GEOMETRY):
+        for group in COUNTER_GROUPS:
             subset = [d for _, d in samples if group[0] in d]
             if subset:
                 print(f"    in {len(subset)} intervals  " +

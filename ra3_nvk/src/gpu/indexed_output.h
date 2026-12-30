@@ -32,12 +32,13 @@ class IndexedOutput {
   bool DrawLayer(uint32_t id,const frame::State& state,const IndexedUpload& src,
                  LiveTexture* atlas,LiveTexture* mask,bool first,const WorldProgram* program,
                  const world::Declaration* declaration,const world::Material* material,LiveTexture* sky,
-                 std::span<const uint32_t> grid,uint64_t pixelKey);
+                 const terrain::Patch* grid,uint64_t pixelKey);
   bool Flush();
   bool BeforeMovie();
   void SampleLayer(const char* layer,uint32_t frame);
   uint32_t Batches() const;
   uint64_t SavedVertexBytes() const;
+  const terrain::UploadCache& GridUploads() const;
   void InspectMirror(uint32_t frame);
   bool RetireTexture(LiveTexture& texture);
   uint32_t Splits() const;

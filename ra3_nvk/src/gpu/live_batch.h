@@ -33,6 +33,9 @@ class LiveBatch {
   bool triedMeshStorage=false;
   dk::UniqueMemBlock indexStorage;
   bool triedIndexStorage=false;
+  dk::UniqueMemBlock gridStorage;
+  bool triedGridStorage=false;
+  terrain::UploadCache gridCache;
   uint64_t savedVertexBytes=0;
   dk::UniqueCmdBuf cmd;
   dk::UniqueMemBlock spareCommands,spareData;
@@ -160,6 +163,7 @@ class LiveBatch {
   }
   uint32_t batches() const { return submissions; }
   uint64_t savedBytes() const { return savedVertexBytes; }
+  const terrain::UploadCache& gridUploads() const { return gridCache; }
   uint32_t pipelined() const { return overlaps; }
   uint32_t splitCount() const { return splits; }
   uint32_t keptCount() const { return heldImages; }
@@ -371,13 +375,13 @@ class LiveBatch {
               const world::Declaration* decl,TranslatedDraw::Clear clear,
               const dk::ImageDescriptor* second=nullptr,
               std::span<const dk::ImageDescriptor* const> extra={},
-              std::span<const uint32_t> grid={},bool pixelBank=false,
+              const terrain::Patch* grid=nullptr,bool pixelBank=false,
               const LiveTexture* aux1=nullptr,const LiveTexture* aux2=nullptr) {
     if (!extra.empty() && (!second || (extra.size()!=1 && extra.size()!=3 && extra.size()!=7))) return false;
     auto* mesh=decl ? decl->cached : nullptr;
     const auto* direct=decl && decl->direct && decl->direct->words ? decl->direct : nullptr;
-    if (direct && (mesh || !grid.empty())) return false;
-    const auto vertices=grid.empty() ? std::span<const uint32_t>(mesh ? mesh->packed : src.vertices) : grid;
+    if ((direct && mesh) || (grid && (direct || mesh || !decl || !decl->tileGrid || decl->indices))) return false;
+    const auto& vertices=grid ? grid->vertices : mesh ? mesh->packed : src.vertices;
     const size_t words=direct ? direct->words : vertices.size();
     auto* list=decl ? decl->indices : nullptr;
     const bool resident=list && list->resident;
@@ -410,11 +414,22 @@ class LiveBatch {
     } else vertexBank=put(src.vertexConstants.data(),4096);
     // A flush in begin() invalidates all offsets, so check the batch here.
     DkBufExtents geometry{};
+    DkBufExtents indexRange{};
+    if (grid && !triedGridStorage) {
+      triedGridStorage=true;
+      gridStorage=dk::MemBlockMaker(device,terrain::UploadCache::storageBytes).create();
+    }
+    const bool boundGrid=grid && gridCache.bind(*grid,gridStorage ? gridStorage.getCpuAddr() : nullptr,
+                                                submissions,pending);
     if (mesh && !triedMeshStorage) {
       triedMeshStorage=true;
       meshStorage=dk::MemBlockMaker(device,world::MeshCache::storageBytes).create();
     }
-    if (direct) {
+    if (boundGrid) {
+      const auto address=gridStorage.getGpuAddr()+grid->slot*terrain::UploadCache::stride;
+      geometry={address,vb};
+      indexRange={address+terrain::UploadCache::vertexBytes,ib};
+    } else if (direct) {
       geometry={data.getGpuAddr()+used,vb};
       direct->upload(static_cast<uint32_t*>(data.getCpuAddr())+used/4);
       used+=align(vb);
@@ -436,7 +451,6 @@ class LiveBatch {
       geometry=put(vertices.data(),vb);
       if (mesh) { mesh->gpu=geometry.addr; mesh->batch=submissions; }
     }
-    DkBufExtents indexRange{};
     if (list && !triedIndexStorage) {
       triedIndexStorage=true;
       indexStorage=dk::MemBlockMaker(device,ui::IndexCache::storageBytes).create();
@@ -448,7 +462,7 @@ class LiveBatch {
       }
       list->reader=submissions;
       indexRange={indexStorage.getGpuAddr()+list->offset,ib};
-    } else {
+    } else if (!boundGrid) {
       if (resident) return false;
       indexRange=put(src.indices.data(),ib);
     }

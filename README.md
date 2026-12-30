@@ -6,9 +6,11 @@
 
 I finally got Red Alert 3 running on my Switch! I used GPT-6.3 Astra with extra-high reasoning to help build and debug this fork. It cost me a lot, lol. Watching the tanks roll across the tutorial map made it worth it.
 
-The campaign is playable on Switch, with the original Xbox 360 mission progression. In my [0.26.8 handheld test](#switch-performance), the game averaged **26.93 FPS** at 720p, with dips during heavy combat.
+The campaign is playable on Switch, with the original Xbox 360 mission progression. My [latest handheld run](#switch-performance) averaged **26.77 FPS** at 720p on 0.26.9. Combat can still drop below the 30 FPS target.
 
-The main branch builds **0.26.9**. Repeated models can now reuse triangle indices on the GPU after an exact comparison with the Xbox data. The renderer also reuses identical shader code and skips redundant vertex and uniform bindings. Resolution, shadow sizes and effects are unchanged. **Switch FPS for 0.26.9 is pending.**
+The main branch builds **0.26.10**. The renderer now keeps terrain vertices and triangle indices on the GPU for reuse while the camera moves. It also compares large texture and mesh buffers in larger blocks on ARM64. Resolution, shadow sizes and effects are unchanged. Switch performance for this build still needs testing.
+
+In 0.26.9, repeated models gained GPU index reuse after an exact comparison with the Xbox data. The renderer also reuses identical shader code and skips redundant vertex and uniform bindings.
 
 In 0.26.8 the renderer started reusing textures when only filtering or wrapping changed. It also recycles image memory after the GPU finishes with it, converts common Xbox texture layouts in larger blocks and copies eligible vertex data directly into the upload buffer. Resolution stays at 1280×720. Moving units and scenery each have a 1024×1024 shadow map.
 
@@ -24,11 +26,16 @@ On [0.26.3](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/c672613f
 
 ## Switch performance
 
+I measured [0.26.9](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/3b4b0871da6894a4b78c2c1aaa6412810eea2c038259a5e7c982eafed9d5286d) over 5 minutes and 34 seconds of handheld gameplay. Of the 149 intervals, 44 reached 29 FPS. Frame gaps of at least 50 ms accounted for 384 of 8,940 frames (4.30%). All 42 clock samples showed 1,326 MHz CPU, 460.8 MHz GPU and 1,600 MHz memory. The run used 1280×720 and two 1024×1024 shadow maps.
+
 I measured [0.26.8](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/d7723d5fb5951353ebdeaca7c0fcec7cb85e53ca0d0b983a389a05d6ea142cb6) in handheld mode at 1280×720 over 11 minutes and 28 seconds of gameplay. The first minute of the resumed battle averaged 19.23 FPS. The next mission opened at 27.92 FPS.
 
 | Scene | Average FPS | Sample |
 | --- | ---: | ---: |
-| **Handheld gameplay, 0.26.8** | **26.93** | **18,540 frames across two missions** |
+| **Handheld gameplay, 0.26.9** | **26.77** | **8,940 frames** |
+| Electrical attacks, 0.26.9 | 24.85 | 900 frames within the same run |
+| Infantry, 0.26.9 | 26.39 | 7,080 frames within the same run |
+| Handheld gameplay, 0.26.8 | 26.93 | 18,540 frames across two missions |
 | Vladivostok, resumed through completion | 26.79 | 16,140 frames |
 | Vladivostok, first 59 seconds after resuming | 19.23 | 1,140 frames |
 | Vladivostok, electrical attacks | 24.90 | 4,500 frames |

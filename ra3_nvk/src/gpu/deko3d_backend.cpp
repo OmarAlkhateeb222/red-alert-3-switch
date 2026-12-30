@@ -179,7 +179,7 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   world::Declaration native;
   world::DirectVertices direct;
   std::optional<frame::State> state;
-  std::span<const uint32_t> grid;
+  const terrain::Patch* grid=nullptr;
   const bool movie=pixelKey_==screen::videoPixel;
   uint32_t id=0;
   // LiveBatch copies the input before returning. Retain vector capacity.
@@ -303,7 +303,7 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     if (native.tileGrid) {
       if (traceLayers && (worldFrames==320 || worldFrames==1500)) traceGrid(gridTrace,src,*state);
       grid=grids.get(src.vertices,src.indices);
-      if (grid.empty() && !terrain::expand(src.vertices,src.indices)) {
+      if (!grid && !terrain::expand(src.vertices,src.indices)) {
         if (!rejectedGrids++) std::fprintf(stderr,"[RA3 grid] invalid topology first=%u indices=%u first six=%u,%u,%u,%u,%u,%u\n",
             src.vertices.back(),unsigned(src.indices.size()),src.indices[0],src.indices[1],src.indices[2],
             src.indices.size()>=6 ? src.indices[3] : 0u,src.indices.size()>=6 ? src.indices[4] : 0u,
@@ -836,7 +836,8 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
   if ((++swaps%60)==0 || swaps==1) {
     const uint64_t now=duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
     const auto& w=pacing.window;
-    char row[1792];
+    const auto& tiles=output.GridUploads();
+    char row[2048];
     const auto n=std::snprintf(row,sizeof(row),
                  "[RA3 layers] frames=%u draws=%u hits=%u missed=%u interval_ms=%llu "
                  "grid_hits=%u insets=%u inset_miss=%u gamma=%u marks=%u highlight_tests=%u outlines=%u sky=%u\n"
@@ -851,6 +852,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  "sampler_reuses=%u image_reuses=%u direct_kib=%llu "
                  "index_hits=%u index_misses=%u index_bypass=%u index_kib=%llu layout_hits=%u system_hits=%u "
                  "shader_hits=%u shader_misses=%u "
+                 "grid_reuses=%u grid_uploads=%u grid_bypasses=%u grid_kib=%llu "
                  "fog=%u mirror=%u wakes=%u water_mirror=%u water_wakes=%u underwater=%u "
                  "max_us=%llu ge50=%u ge100=%u light_n=%u light_us=%llu other_n=%u other_us=%llu\n",
                  uiFrames,uiDraws,cacheHits,uiMiss,(unsigned long long)(lastTick ? now-lastTick : 0),
@@ -868,6 +870,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  indexHits,indexMisses,indices.bypasses,(unsigned long long)(indexBytes/1024),
                  output.ReusedLayouts(),output.ReusedSystems(),
                  bindings_[0].hits+bindings_[1].hits,bindings_[0].misses+bindings_[1].misses,
+                 tiles.hits,tiles.uploads,tiles.bypasses,(unsigned long long)(tiles.savedBytes/1024),
                  fogFrames,mirrorDraws,wakeDraws,waterMirrors,waterWakes,underwater,
                  (unsigned long long)w.longest,w.over50,w.over100,w.lights,(unsigned long long)w.lightUs,
                  w.others,(unsigned long long)w.otherUs);

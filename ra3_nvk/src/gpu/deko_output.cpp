@@ -326,6 +326,10 @@ bool IndexedOutput::Upload(LiveTexture& texture,std::span<const uint32_t> data,b
 }
 uint32_t IndexedOutput::Batches() const { return ctx ? ctx->batch.batches() : 0; }
 uint64_t IndexedOutput::SavedVertexBytes() const { return ctx ? ctx->batch.savedBytes() : 0; }
+const terrain::UploadCache& IndexedOutput::GridUploads() const {
+  static const terrain::UploadCache empty;
+  return ctx ? ctx->batch.gridUploads() : empty;
+}
 uint32_t IndexedOutput::Pipelined() const { return ctx ? ctx->batch.pipelined() : 0; }
 uint32_t IndexedOutput::Splits() const { return ctx ? ctx->batch.splitCount() : 0; }
 uint32_t IndexedOutput::KeptImages() const { return ctx ? ctx->batch.keptCount() : 0; }
@@ -341,7 +345,7 @@ bool IndexedOutput::RetireTexture(LiveTexture& texture) {
 bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const IndexedUpload& src,
                               LiveTexture* atlas,LiveTexture* mask,bool first,const WorldProgram* program,
                               const world::Declaration* declaration,const world::Material* material,LiveTexture* sky,
-                              std::span<const uint32_t> grid,uint64_t pixelKey) {
+                              const terrain::Patch* grid,uint64_t pixelKey) {
   if (!Healthy() || !src.fetch || !ctx->batch.open(ctx->device,ctx->queue)) return false;
   if (!program && (!id || id>ctx->count || !ctx->programs[id-1].generic)) return false;
   using Clear=TranslatedDraw::Clear;

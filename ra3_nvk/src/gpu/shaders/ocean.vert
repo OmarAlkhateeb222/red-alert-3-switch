@@ -12,6 +12,7 @@ layout(location=1) out vec4 foamUV;
 layout(location=2) out vec3 surface;
 layout(location=3) out vec4 lightClip;
 layout(location=4) flat out vec2 projection;
+layout(location=5) flat out vec3 vertical;
 
 float pick(vec4 v,int s) { return s<4 ? v[s] : float(s-4); }
 void main() {
@@ -36,6 +37,10 @@ void main() {
     float ww=dot(c[122].xyz,c[122].xyz);
     float a=dot(c[121].xyz,c[122].xyz)/max(ww,1e-8);
     projection=vec2(a*ndc_scale.z+ndc_offset.z,(c[121].w-a*c[122].w)*ndc_scale.z);
+    // Clip-space change per world unit of elevation. The captured scene
+    // starts at the upper left, so its Y axis runs down the screen.
+    vertical=vec3((vec2(c[119].z,c[120].z)*ndc_scale.xy+ndc_offset.xy*c[122].z)
+                  *vec2(1.,-1.),c[122].z);
     // The Xbox ocean packs two opposing rotated ripple coordinates into o1.
     const vec2 axis=vec2(.00143397413,.0020478568);
     vec2 x=world.x*axis, y=world.y*axis;

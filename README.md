@@ -6,20 +6,23 @@
 
 I finally got Red Alert 3 running on my Switch! I used GPT-6.3 Astra with extra-high reasoning to help build and debug this fork. It cost me a lot, lol. Watching the tanks roll across the tutorial map made it worth it.
 
-**Playable on Switch through Krasna-45.** I finished the first two Soviet missions and reached the cutscene after mission 2. The tutorials are playable, and the commander video appears beside the minimap. In 0.26.1 the main menu responds smoothly again and the cage walls around Natasha and the War Bears are visible. The rest of the campaign still needs testing.
+**I reached Vladivostok on Switch.** I finished the first two Soviet missions and started building a base on the island in mission 3. The cutscene after mission 2 played in sync in my 0.26.2 test. The tutorials are playable, the commander video appears beside the minimap, and the cages around Natasha and the War Bears are visible. I haven't finished testing mission 3 or the rest of the campaign.
 
-For the version I played, use the [0.26.1 source release](https://github.com/OmarAlkhateeb222/red-alert-3-switch/releases/tag/v0.26.1). The main branch builds **0.26.2** for testing cutscene sync. It reduces CPU work in the VP6 video decoder while leaving audio speed and gameplay timing unchanged. Lip sync after mission 2 still needs confirmation on Switch.
+The main branch builds **0.26.3** for testing water reflections and model rendering. Water now picks up more light from the map's sky and can reflect nearby objects visible on screen. The renderer can reuse more models between draws. Switch performance for this build still needs measuring. The [0.26.2 source](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/a266c7f12bf40baf3366db6561b669eb30a3337fa1fd665344a3c53a37d09e5c) is the version I tested in Vladivostok.
 
 **Switch performance at 1280×720**
 
 | Scene | Average FPS | Sample |
 | --- | ---: | ---: |
+| Vladivostok, 0.26.2 | 24.13 | 9,360 gameplay frames |
+| Vladivostok with infantry, 0.26.2 | 22.88 | 6,060 frames within the same run |
+| Vladivostok with electrical bolts, 0.26.2 | 21.66 | 1,800 frames within the same run |
 | Main menu, 0.26.1 | 29.83 | 180 frames before the mission |
 | Krasna-45, 0.26.1 | 24.27 | 15,000 gameplay frames |
 | Krasna-45, 0.26.0 | 28.55 | 4,680 gameplay frames |
 | Krasna-45, 0.25.0 | 24.90 | 11,760 gameplay frames |
 
-The busy menu averaged 21.68 FPS in 0.26.0. The gameplay runs cover different fights, camera angles and army sizes. The longer 0.26.1 run had a median of 24.48 FPS across 250 intervals of 60 frames. Expect dips in combat.
+The Vladivostok run had a median of 24.51 FPS across 156 intervals of 60 frames. Only 15 intervals reached 29 FPS or higher. Each subset includes intervals with at least one draw of that type. These samples overlap, and other factors like army size and camera angle also affect performance.
 
 This project builds on [Fishnoop/ra3-nx](https://github.com/Fishnoop/ra3-nx). It translates Xbox 360 PowerPC code to ARM64 ahead of time using ReXGlue and renders with deko3D. This fork adds its own renderer, settings overlay, Windows build tools and tests. Its version numbers are independent of upstream.
 
@@ -67,7 +70,7 @@ Use the **packaged** `game/default.xex` from the local build. Replacing it with 
 
 ## Known issues
 
-- **Movie sync** — In the full-screen cutscene after Krasna-45, speech gets ahead of lip movement on 0.26.1. Earlier movies can play in sync.
+- In Vladivostok the allied MCV appeared to deploy near the center after I built on the east side. The mission has separate deployment zones and shared income. The ally can build on an open ore node. The exact MCV position still needs checking. The port leaves the deployment script and AI unchanged.
 - Frame rate sometimes drops during fights.
 - In an earlier build Natasha sometimes stayed in the enclosure while other allied units moved. The cage fix affects rendering only. Reports should mention whether the gate opened and which units were still inside.
 - The briefing map, weapon effects and formation previews need checking on hardware. Some effects still depend on offscreen passes the renderer skips.

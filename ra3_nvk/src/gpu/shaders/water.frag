@@ -4,6 +4,7 @@ layout(location=1) in vec4 foamUV;
 layout(location=2) in vec3 surface;
 layout(location=3) in vec4 lightClip;
 layout(location=4) flat in vec2 projection;
+layout(location=5) flat in vec3 vertical;
 layout(std140,binding=1) uniform Sys {
     vec4 ndc_scale, ndc_offset, alpha;
     uvec4 bools[2], loops[8];
@@ -19,6 +20,37 @@ layout(binding=3) uniform sampler2D floorZ;
 layout(binding=4) uniform sampler2D shadows;
 #ifdef WATER_SKY
 layout(binding=5) uniform samplerCube environment;
+
+// Reflect visible geometry from the existing pre-water snapshot. Project
+// the view ray mirrored about the water plane instead of flipping the
+// screen around a fixed horizon. Three depth probes, at most one color tap.
+vec4 localReflection(vec2 screen,vec2 size,float height,vec2 ripple) {
+    float z=gl_FragCoord.z-projection.x;
+    if (!(height>1. && height<1e6) || abs(projection.y)<1e-5 || abs(z)<1e-6)
+        return vec4(0.);
+    float invW=gl_FragCoord.w;
+    vec2 slope=(vertical.xy-(2.*screen-1.)*vertical.z)*invW;
+    float dw=1./height+2.*vertical.z*invW;
+    // At elevation h the reflected point is the original view ray
+    // extended by h/height, then raised by 2h in world space.
+    for (int i=0;i<3;++i) {
+        float h=i==0 ? 6. : (i==1 ? 18. : 42.);
+        float w=1.+h*dw;
+        if (w<.5) break;
+        vec2 uv=screen+slope*(h/w)+ripple*min(h*.0008,.016);
+        vec2 edge=min(uv,1.-uv)*size;
+        float margin=min(edge.x,edge.y);
+        if (margin<.5) break;
+        // z-a = b/W. The ratio is independent of the depth convention.
+        float d=texelFetch(floorZ,ivec2(uv*size),0).r;
+        float hit=(d-projection.x)*w/z-1.;
+        if (hit>=0.) {
+            float weight=(1.-smoothstep(.05,.16,hit))*smoothstep(.5,3.,margin);
+            return vec4(textureLod(scene,uv,0.).rgb,weight);
+        }
+    }
+    return vec4(0.);
+}
 #endif
 float waterDepth(float z) {
     if (abs(projection.y)<.00001) return abs(z-gl_FragCoord.z)*500.;
@@ -72,20 +104,24 @@ void main() {
         if (all(greaterThanEqual(q,vec3(0.))) && all(lessThanEqual(q,vec3(1.))))
             shadow=mix(.60,1.,step(q.z-.0005,texelFetch(shadows,ivec2(q.xy*1023.),0).r));
     }
-#ifdef WATER_SKY
-    // Sample the map's linear HDR sky. Bound highlights without flattening
-    // the reflected clouds into a solid band at grazing angles.
-    vec3 reflection=clamp(texture(environment,r).rgb,0.,8.)*sun;
-    sky=mix(sky,reflection/(.65+.55*reflection),.84);
 #endif
-#endif
-    float glint=pow(max(0.,dot(r,normalize(vec3(.32,.53,.79)))),92.);
     vec3 deep=vec3(.015,.17,.30), shallow=vec3(.065,.56,.57);
     vec3 sea=mix(shallow,deep,1.-exp2(-depth*.028));
     sea*=1.+.33*normal.x+.18*normal.y+.035*swell.x;
     sea=mix(seabed,sea,clamp(1.-exp2(-depth*.067),.13,.98));
+#ifdef WATER_SKY
+    // The ocean material adds the map environment at grazing angles.
+    // Approximate its 2.2 exponent by squaring, then compress bright peaks.
+    vec3 env=clamp(texture(environment,r).rgb,0.,8.);
+    vec3 shine=env*env*sun*(.055+1.8*(1.-facing));
+    vec3 lit=sea+(1.-sea)*shine/(1.+shine);
+    vec4 local=localReflection(screen,size,toEye.z,normal.xy);
+    lit=mix(lit,local.rgb,local.a*(.18+.37*(1.-facing)));
+#else
+    float glint=pow(max(0.,dot(r,normalize(vec3(.32,.53,.79)))),92.);
     float fresnel=.12+.72*(1.-facing)*(1.-facing);
     vec3 lit=mix(sea,sky,fresnel)+sun*glint*.62;
+#endif
     color=vec4(shadow*mix(lit,vec3(.88,.96,1.)*sun,foam),
 #ifdef WATER_COAST
                .98);

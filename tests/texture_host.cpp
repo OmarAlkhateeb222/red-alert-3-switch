@@ -58,6 +58,9 @@ int main(int argc, char** argv) {
   require(ctx,"OpenGL 4.6");
 #define LOAD(type, name) auto name = reinterpret_cast<type>(SDL_GL_GetProcAddress(#name)); require(name, #name)
   LOAD(PFNGLGETSTRINGPROC, glGetString);
+#ifdef RA3_GRID_TEST
+  LOAD(PFNGLCLIPCONTROLPROC, glClipControl);
+#endif
   LOAD(PFNGLCREATESHADERPROC, glCreateShader);
   LOAD(PFNGLSHADERSOURCEPROC, glShaderSource);
   LOAD(PFNGLCOMPILESHADERPROC, glCompileShader);
@@ -454,6 +457,34 @@ int main(int argc, char** argv) {
             glTexImage2D(GL_TEXTURE_CUBE_MAP_POSITIVE_X+f,0,GL_RGBA16F,1,1,0,GL_RGBA,GL_UNSIGNED_BYTE,black);
           view[53]=1;
           require(render(0)[40]<first[40],"Reflected cubemap was ignored");
+          // Use the Switch viewport convention. A red object above the
+          // waterline should reflect downwards only when its depth matches.
+          glClipControl(GL_UPPER_LEFT,GL_ZERO_TO_ONE);
+          std::array<uint8_t,12*4*4> pier{};
+          for (unsigned j=0;j<48;++j) pier[4*j]=j<24 ? 255 : 0;
+          glActiveTexture(GL_TEXTURE2);
+          glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,12,4,0,GL_RGBA,GL_UNSIGNED_BYTE,pier.data());
+          bank[120*4+2]=.010f;
+          bank[121*4+3]=.5f;
+          bank[122*4+2]=-.005f;
+          for (bool reversed:{false,true}) {
+            bank[121*4+2]=reversed ? 0.f : -.005f;
+            auto sample=[&](float z) {
+              for (unsigned j=0;j<48;++j) {
+                float d=j<24 ? z : .95f;
+                ramp[j]=reversed ? 1.f-d : d;
+              }
+              glActiveTexture(GL_TEXTURE3);
+              glTexImage2D(GL_TEXTURE_2D,0,GL_R32F,12,4,0,GL_RED,GL_FLOAT,ramp.data());
+              return int(render(0)[4*(2*12+9)]);
+            };
+            const int open=sample(.95f);
+            require(sample(.43f)>open+14,"Missing projected reflection");
+            require(sample(.03f)==open,"Foreground leaked into reflection");
+          }
+          glClipControl(GL_LOWER_LEFT,GL_NEGATIVE_ONE_TO_ONE);
+          bank[120*4+2]=bank[121*4+3]=bank[122*4+2]=0;
+          glActiveTexture(GL_TEXTURE0);
         }
         bank[121*4+2]=1;
       }

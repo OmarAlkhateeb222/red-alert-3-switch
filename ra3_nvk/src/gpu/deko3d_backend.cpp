@@ -694,6 +694,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  "bolts=%u lasers=%u lines=%u beam_fallback=%u beam_miss=%u "
                  "clip_writes=%u clip_tests=%u pipelined=%u props=%u cliffs=%u "
                  "video=%u changes=%u held_copies_saved=%u busy=%u mesh_hits=%u "
+                 "large_hits=%u mesh_misses=%u "
                  "max_us=%llu ge50=%u ge100=%u light_n=%u light_us=%llu other_n=%u other_us=%llu\n",
                  uiFrames,uiDraws,cacheHits,uiMiss,(unsigned long long)(lastTick ? now-lastTick : 0),
                  grids.hits,insetDraws,insetMisses,gammaDraws,marks,highlightTests,outlined,reflected,
@@ -703,6 +704,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  bolts,lasers,lines,beamFallbacks,beamMisses,
                  clipWrites,clipTests,output.Pipelined(),propDraws,cliffDraws,
                  movies,movieChanges,heldCopies,unsigned(pacing.busy),meshes.hits,
+                 meshes.largeHits,meshes.misses,
                  (unsigned long long)w.longest,w.over50,w.over100,w.lights,(unsigned long long)w.lightUs,
                  w.others,(unsigned long long)w.otherUs);
     if (n>0 && size_t(n)<sizeof(row)) {

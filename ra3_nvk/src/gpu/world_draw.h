@@ -329,9 +329,9 @@ inline void copyWords(uint32_t* dst,const std::byte* src,unsigned words,xe::Endi
   }
 }
 
-// Cache only small single-stream meshes. The same unit often appears many
-// times with different transforms. Keep the original bytes for exact checks
-// when the guest reuses an address. Constants and indices remain per draw.
+// The same unit can be drawn with different transforms. Avoid evicting
+// another unit on every alternating draw when their addresses hash alike.
+// Keep large models separate so they can't displace the small ones.
 struct MeshCache {
   struct Layout {
     unsigned stride=0;
@@ -345,11 +345,26 @@ struct MeshCache {
     std::vector<uint32_t> packed;
     uint64_t gpu=0;
     uint32_t batch=0;
+    uint32_t address=0;
+    uint64_t used=0;
   };
-  std::array<Entry,128> entries{};
-  uint32_t hits=0;
-  Entry& slot(uint32_t address) {
-    return entries[((address>>2)*2654435761u)>>25];
+  static constexpr size_t smallLimit=32768,largeLimit=131072;
+  using Set=std::array<Entry,4>;
+  std::array<Set,32> small{};
+  std::array<Set,4> large{};
+  uint64_t clock=0;
+  uint32_t hits=0,largeHits=0,misses=0;
+  Entry& slot(uint32_t address,size_t bytes) {
+    const unsigned hash=(address>>2)*2654435761u;
+    auto& set=bytes<=smallLimit ? small[hash>>27] : large[hash>>30];
+    auto* slot=&set.front();
+    for (auto& e:set) {
+      if (e.used && e.address==address) { slot=&e; break; }
+      if (e.used<slot->used) slot=&e;
+    }
+    slot->used=++clock;
+    slot->address=address;
+    return *slot;
   }
 };
 
@@ -457,19 +472,23 @@ struct Declaration {
       const auto data=read(uint32_t(addr),b.words*4);
       if (data.size()!=b.words*4) return false;
       total+=b.words;
-      if (cache && buffers==1 && data.size()>=512 && data.size()<=32768) {
+      if (cache && buffers==1 && data.size()>=512 && data.size()<=MeshCache::largeLimit) {
         MeshCache::Layout layout{b.stride,vf.endian,{}};
         for (unsigned n=0;n<count;++n) {
           const auto& a=attr[n];
           if (a.format==Format::k_10_11_11 || a.format==Format::k_11_11_10)
             layout.normals[n]=1+2*a.offset+unsigned(a.format==Format::k_11_11_10);
         }
-        cached=&cache->slot(uint32_t(addr));
+        cached=&cache->slot(uint32_t(addr),data.size());
+        // Addresses can be recycled. Check every byte and the full packing
+        // layout before reusing a decoded stream or its current GPU upload.
         if (cached->layout==layout && cached->source.size()==data.size() &&
             ui::equalBytes(cached->source.data(),data.data(),data.size())) {
           ++cache->hits;
+          if (data.size()>MeshCache::smallLimit) ++cache->largeHits;
           return true;
         }
+        ++cache->misses;
         cached->gpu=0;
         cached->layout=layout;
         cached->source.assign(data.begin(),data.end());

@@ -581,6 +581,33 @@ int main(int argc,char** argv) {
     assert(cache.hits==1);
     assert(!mesh.unpackRange(regs,0,127,[&](uint32_t a,size_t n){return read(a,n-1);},batch.vertices,batch.fetch.emplace()));
     assert(!mesh.cached);
+    // Repeated units at addresses with the same old direct-mapped index.
+    auto original=buffer.address;
+    sample();
+    const auto before=cache.hits;
+    const auto index=[](uint32_t word){return (word*2654435761u)>>25;};
+    unsigned other=original+512;
+    while (index(other)!=index(original)) ++other;
+    buffer.address=other;
+    sample();
+    buffer.address=original;
+    sample();
+    assert(cache.hits==before+1);
+
+    buffer.size=16384;
+    std::memcpy(&regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+190],&buffer,sizeof(buffer));
+    auto large=[&] {
+      assert(mesh.unpackRange(regs,0,4095,read,batch.vertices,batch.fetch.emplace()));
+      assert(mesh.cached && mesh.cached->packed.size()==16384);
+    };
+    large();
+    mesh.cached->gpu=123;
+    large();
+    assert(mesh.cached->gpu==123 && cache.hits==before+2);
+    data[addr+65535]^=1;
+    large();
+    assert(!mesh.cached->gpu && cache.hits==before+2);
+    data[addr+65535]^=1;
   }
   regs[XE_GPU_REG_PA_CL_VPORT_ZSCALE]=std::bit_cast<unsigned>(1.f);
   regs[XE_GPU_REG_RB_BLENDCONTROL0]=0x00010001;

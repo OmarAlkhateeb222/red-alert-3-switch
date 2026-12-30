@@ -43,6 +43,13 @@ class PublicBuildTests(unittest.TestCase):
         rows=list(scene_perf.intervals(effects(60)+effects(120)+report(180)))
         self.assertEqual([rows[0][2][k] for k in scene_perf.EFFECTS],list(range(60,481,60)))
         self.assertNotIn("bolts",rows[1][2])
+        def meshes(n):
+            rows=report(n)
+            rows[-1]+=f" large_hits={2*n} mesh_misses={n*3}"
+            return rows
+        rows=list(scene_perf.intervals(report(60)+meshes(120)+meshes(180)))
+        self.assertNotIn("large_hits",rows[0][2])
+        self.assertEqual([rows[1][2][k] for k in scene_perf.MESH],[120,180])
 
     def test_movie_windows(self):
         def row(n,changes):

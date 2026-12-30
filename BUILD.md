@@ -1,4 +1,4 @@
-# Building the 0.26.1 test version on Windows
+# Building 0.26.1 on Windows
 
 The supported path for this fork is [build.py](build.py). Run it from the repository root in **PowerShell**. It builds a private NRO and matching data folder. Nothing is uploaded or written to your Switch.
 

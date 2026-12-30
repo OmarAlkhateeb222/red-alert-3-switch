@@ -18,7 +18,7 @@ Use [BUILD.md](BUILD.md) for the Windows environment and supported Xbox 360 inpu
 
 1. Validate the input program pair and verify the staged directory. Build an analyzer and translate the private shader catalog from the owner's `system.big`.
 2. Compile the deko3D backend, launcher and SDK runtime with temporary patched SDK files. Build the pinned FFmpeg fork and check that it includes the raw XMA decoder.
-3. Run the PC code generator and apply direct-call optimizations. The ARM64 build applies NEON optimizations to private copies of four verified movie workers. The generated source files remain untouched by that step.
+3. Run the PC code generator and apply direct-call optimizations. The ARM64 build applies NEON optimizations to private copies of six verified movie workers. The generated source files remain untouched by that step.
 4. Audit guest imports and dispatch entries, link the ELF, then package the NRO and verify its contents. See `<work>/first-boot.json` for the local build ID and file inventory. Keep the unstripped ELF for local debugging.
 
 Two console services, `XeKeysConsolePrivateKeySign` and `XeKeysConsoleSignatureVerification`, return `X_STATUS_NOT_SUPPORTED`. Features that rely on those services may fail.
@@ -43,7 +43,7 @@ $work = 'C:\RA3\work'
 python tests/check_screen_draw.py "$work\owner\startup\switch\games\en-es" --effects "$work\owner" --terrain-gpu
 ```
 
-To compare two private ARM64 builds, install `unicorn` and `pyelftools` into your Python environment. Run `python tests/check_movie_jobs.py OLD.elf NEW.elf C:\RA3\work\sd\switch\ra3-first-boot\game\default.xex`. This compares memory and register output across 320 synthetic jobs. Instruction counts are specific to those fixtures.
+To compare two private ARM64 builds, install `unicorn` and `pyelftools` into your Python environment. Run `python tests/check_movie_jobs.py OLD.elf NEW.elf C:\RA3\work\sd\switch\ra3-first-boot\game\default.xex`. This compares memory and register output across 560 synthetic jobs, including misaligned buffers and unusual strides. Instruction counts are specific to those fixtures.
 
 ## Reporting a bug
 
@@ -51,6 +51,8 @@ Open an [issue](https://github.com/OmarAlkhateeb222/red-alert-3-switch/issues) w
 
 - **Combat drops** · Note army size and whether disabling shadows changes the slowdown. Copy `ra3-scene.log` before restarting and run `python tests/scene_perf.py --segments PATH_TO_LOG` locally. The renderer saves groups of five 60-swap intervals for up to 600 samples. A forced exit may lose the last group. Use `rex_stderr.log` for longer sessions or earlier builds.
 - **Missing commander video** · Include the mission and dialogue cue, and whether the voice plays. Compare the `insets` and `inset_miss` counts for that segment. They count submitted and rejected small video draws. A submission alone cannot verify what was visible on the screen.
+- **Full-screen dialogue** · Note when sync starts drifting and which comes first. Run `python tests/scene_perf.py --movies PATH_TO_LOG` on a 0.25.0 or newer log to measure changes in displayed images. Static shots and repeated frames can lower this count. The log cannot measure lip sync directly.
+- **Selection and water** · The gameplay summary counts marked model draws, highlight tests, outline passes and sky textures supplied to water draws. Include the map, unit type and whether the outline disappears after deselection.
 - **Text colors** · Identify the menu, faction and exact text affected. Mention whether the text remains readable.
 - **Intro playback** · Let the opening movie run for 30 seconds and stay at the menu for a few seconds. The local `ra3-intro.log` records changed images and submissions for up to 90 seconds. Still images may legitimately repeat.
 

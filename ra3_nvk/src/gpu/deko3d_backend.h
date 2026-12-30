@@ -18,13 +18,17 @@ class DekoIndexedProcessor final : public IndexedDrawProcessor {
   std::array<LiveTexture,3> insetTextures{};
   uint32_t insetDraws=0,insetMisses=0,gammaDraws=0;
   terrain::Cache grids;
+  world::MeshCache meshes;
   screen::IntroTiming intro;
-  uint32_t repeats=0,padding=0;
+  uint32_t repeats=0,padding=0,movieChanges=0,heldCopies=0;
   uint32_t masked=0,details=0;
   uint32_t rejectedGrids=0,effects=0,shadowDraws=0;
   uint32_t waterDraws=0,waterFallbacks=0,trackDraws=0;
   uint32_t uploads=0,lightUpdates=0,infantry=0,colored=0,maskMisses=0;
   world::LightHistory light;
+  world::Outlines outlines;
+  uint32_t marks=0,highlightTests=0,outlined=0,reflected=0;
+  void compositeOutlines();
   world::Pacing pacing;
   world::Reports reports;
   bool viewChanged=false;

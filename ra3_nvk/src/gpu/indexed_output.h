@@ -34,9 +34,11 @@ class IndexedOutput {
                  const world::Declaration* declaration,const world::Material* material,LiveTexture* sky,
                  std::span<const uint32_t> grid,uint64_t pixelKey);
   bool Flush();
+  bool BeforeMovie();
   void SampleLayer(const char* layer,uint32_t frame);
   uint32_t Batches() const;
   bool PresentUi();
+  bool Outline(const world::Outlines& selection);
   bool HasFast(uint32_t id) const;
   bool Draw(IndexedStream& stream,uint32_t id,const rex::graphics::RegisterFile& regs,const IndexedUpload& src);
   bool Present(std::span<const uint32_t> rgba,uint32_t w,uint32_t h,

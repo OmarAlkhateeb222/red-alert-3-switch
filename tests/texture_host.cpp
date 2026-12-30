@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
 #elif defined(RA3_GRID_TEST)
   require(argc==3 || (argc==4 && (std::string(argv[3])=="--link" || std::string(argv[3])=="--detail" ||
                                   std::string(argv[3])=="--ocean124" || std::string(argv[3])=="--ocean33" ||
-                                  std::string(argv[3])=="--tracks" ||
+                                  std::string(argv[3])=="--tracks" || std::string(argv[3])=="--outline" ||
                                   std::string(argv[3])=="--inset" || std::string(argv[3])=="--tint" ||
                                   std::string(argv[3])=="--native" || std::string(argv[3])=="--effect" ||
                                   std::string(argv[3])=="--caster" || std::string(argv[3])=="--solid" ||
@@ -217,6 +217,33 @@ int main(int argc, char** argv) {
     }
     std::puts(movie ? "PASS: video geometry, UV orientation, three samplers, tint and HUD bounds."
                     : "PASS: gamma-corrected UI color, tint, alpha and HUD bounds.");
+  } else if (std::string(argv[3])=="--outline") {
+    uint8_t ids[16*16]{};
+    for (int y=4;y<12;++y) for (int x=4;x<12;++x) ids[y*16+x]=173;
+    ids[8*16]=34;
+    uint32_t palette[256]{};
+    palette[173]=0xff00ffff;
+    bind(0,GL_UNIFORM_BUFFER,palette,sizeof(palette));
+    glBindBufferBase(GL_UNIFORM_BUFFER,0,buffers[0]);
+    glGenTextures(1,textures);
+    glBindTexture(GL_TEXTURE_2D,textures[0]);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_R8UI,16,16,0,GL_RED_INTEGER,GL_UNSIGNED_BYTE,ids);
+    glViewport(0,0,16,16);
+    glClearColor(0,0,0,1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES,0,3);
+    uint8_t result[256][4]{};
+    glReadPixels(0,0,16,16,GL_RGBA,GL_UNSIGNED_BYTE,result);
+    for (int y=0;y<16;++y) for (int x=0;x<16;++x) {
+      auto* p=result[16*y+x];
+      if (x==3 && y==7) require(p[0]>240 && p[1]>240 && !p[2],"yellow silhouette");
+      if (ids[16*y+x] || x<2 || y<2 || x>=14 || y>=14)
+        require(!p[0] && !p[1] && !p[2],"unselected pixels, model interior and screen edge");
+    }
+    require(!glGetError(),"outline readback");
+    std::puts("PASS: yellow selection follows stencil without filling the unit or wrapping.");
   } else if (std::string(argv[3])=="--ocean124" || std::string(argv[3])=="--ocean33" ||
              std::string(argv[3])=="--tracks") {
     const bool tracks=std::string(argv[3])=="--tracks";

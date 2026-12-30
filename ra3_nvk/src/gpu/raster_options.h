@@ -15,5 +15,6 @@ struct RasterOptions {
   Cull cull=Cull::None;
   bool clockwise=false;
   bool strip=false,restart=false;
+  uint8_t stencilRef=0,stencilWrite=0;
 };
 }  // namespace ra3::gpu

@@ -26,6 +26,8 @@ struct IndexedOutput::Context {
   size_t count=0;
   dk::UniqueMemBlock commands,displays,render,depthStorage,readback,upload;
   dk::UniqueCmdBuf cmd;
+  dk::Fence movieDone{};
+  bool moviePending=false;
   dk::Image buffers[2],target,depth;
   dk::UniqueSwapchain chain;
   dk::UniqueQueue queue;
@@ -33,6 +35,8 @@ struct IndexedOutput::Context {
   std::map<uint64_t,WorldProgram> worldShaders;
   std::array<Program,size_t(world::Pass::Count)> worldPixels;
   Program solidShadow,waterDetail,waterCoast,waterSky,insetPixel,gammaPixel;
+  Program outlineVertex,outlinePixel;
+  bool outlineReady=false;
   dk::UniqueMemBlock sceneStorage,floorStorage;
   dk::Image scene,floor;
   dk::ImageDescriptor sceneView{},floorView{};
@@ -48,9 +52,19 @@ struct IndexedOutput::Context {
     if (healthy()) queue.waitIdle();
   }
   bool healthy() { return queue && !queue.isInErrorState(); }
-  void begin() {
+  // Let the CPU decode the next frame immediately. Only wait when a caller
+  // needs the command memory, descriptors or upload buffer again.
+  bool retireMovie() {
+    if (!moviePending) return true;
+    if (!healthy() || movieDone.wait()!=DkResult_Success) return false;
+    moviePending=false;
+    return true;
+  }
+  bool begin() {
+    if (!retireMovie()) return false;
     cmd.clear();
     cmd.addMemory(commands,0,commands.getSize());
+    return true;
   }
   bool finish() {
     queue.submitCommands(cmd.finishList());
@@ -66,6 +80,8 @@ struct IndexedOutput::Context {
     device=dk::DeviceMaker{}.create();
     if (!device || names.empty() || !presentation.init(device,width,height,directory)) return false;
     presentation.loadMovie(device,directory);
+    outlineReady=outlinePixel.load(device,std::string(directory)+"outline.frag.dksh",1) &&
+                 outlineVertex.load(device,std::string(directory)+"present.vert.dksh",0);
     if (!solidShadow.load(device,std::string(directory)+"shadow_solid.frag.dksh",1)) return false;
     if (!waterDetail.load(device,std::string(directory)+"water_detail.frag.dksh",1)) return false;
     if (!waterCoast.load(device,std::string(directory)+"water_coast.frag.dksh",1) ||
@@ -138,7 +154,7 @@ struct IndexedOutput::Context {
   }
   bool clearDepth(float value) {
     if (!current || !depthStorage) return false;
-    begin();
+    if (!begin()) return false;
     dk::ImageView color(target),z(depth);
     cmd.bindRenderTargets({&color},&z);
     cmd.setViewports(0,{DkViewport{0,0,float(current->width),float(current->height),0,1}});
@@ -182,7 +198,7 @@ struct IndexedOutput::Context {
       current=key;
       return true;
     }
-    begin();
+    if (!begin()) return false;
     dk::ImageView view(target);
     cmd.bindRenderTargets({&view});
     cmd.setViewports(0,{DkViewport{0,0,float(key.width),float(key.height),0,1}});
@@ -341,6 +357,13 @@ bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const Indexe
                            atlas,nullptr,first ? Clear::Color : Clear::None,nullptr,{},{},pixelKey!=screen::bootPixel);
 }
 
+bool IndexedOutput::Outline(const world::Outlines& selection) {
+  return Healthy() && ctx->outlineReady && ctx->depthKey && ctx->current &&
+         ctx->depthKey->width==width && ctx->depthKey->height==height &&
+         ctx->current->width==width && ctx->current->height==height &&
+         ctx->batch.outline(ctx->target,ctx->depth,ctx->outlineVertex,ctx->outlinePixel,selection);
+}
+
 bool IndexedOutput::PresentUi() {
   if (!Healthy()) return false;
   if (!ctx->current || ctx->current->width!=width || ctx->current->height!=height) {
@@ -351,7 +374,7 @@ bool IndexedOutput::PresentUi() {
   if (slot<0 || slot>=2) { Flush(); return false; }
   // No CPU or allocator access to the live batch until waitIdle below.
   if (!ctx->batch.flush(false)) { ctx->queue.waitIdle(); return false; }
-  ctx->begin();
+  if (!ctx->begin()) { ctx->queue.waitIdle(); return false; }
   ctx->presentation.draw(ctx->cmd,slot,ctx->target,ctx->buffers[slot]);
   ctx->queue.submitCommands(ctx->cmd.finishList());
   ctx->queue.presentImage(ctx->chain,slot);
@@ -362,7 +385,7 @@ bool IndexedOutput::PresentUi() {
 std::span<const uint32_t> IndexedOutput::Readback() {
   const auto w=ctx->current->width,h=ctx->current->height;
   if (!ctx->reserve(ctx->readback,w*h*4)) return {};
-  ctx->begin();
+  if (!ctx->begin()) return {};
   ctx->cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image);
   ctx->cmd.copyImageToBuffer(dk::ImageView(ctx->target),{0,0,0,w,h,1},{ctx->readback.getGpuAddr(),0,0});
   if (!ctx->finish()) return {};
@@ -402,6 +425,10 @@ void IndexedOutput::SampleLayer(const char* layer,uint32_t frame) {
   }
 }
 
+bool IndexedOutput::BeforeMovie() {
+  return Healthy() && ctx->batch.beforeMovie();
+}
+
 bool IndexedOutput::PresentMovie(screen::Frame& frame) {
   if (!Healthy() || frame.source!=screen::Source::Video || frame.yuv.size()!=width*height*3/2) return false;
   if (!ctx->presentation.hasMovie()) {
@@ -413,7 +440,7 @@ bool IndexedOutput::PresentMovie(screen::Frame& frame) {
     dk::ImageLayoutMaker(ctx->device).setDimensions(width>>i,height>>i).setFormat(DkImageFormat_R8_Unorm)
         .setFlags(DkImageFlags_PitchLinear).setPitchStride(width>>i).initialize(layouts[i]);
   const auto ySize=Presentation::aligned(layouts[0].getSize()),uvSize=Presentation::aligned(layouts[1].getSize());
-  if (!ctx->reserve(ctx->upload,ySize+2*uvSize)) return false;
+  if (!ctx->retireMovie() || !ctx->reserve(ctx->upload,ySize+2*uvSize)) return false;
   auto* dst=static_cast<uint8_t*>(ctx->upload.getCpuAddr());
   constexpr unsigned n=width*height;
   std::memcpy(dst,frame.yuv.data(),n);
@@ -427,11 +454,13 @@ bool IndexedOutput::PresentMovie(screen::Frame& frame) {
   planes.conversion=frame.matrix.normalized();
   const int slot=ctx->queue.acquireImage(ctx->chain);
   if (slot<0 || slot>=2) return false;
-  ctx->begin();
-  ctx->presentation.drawPass(ctx->cmd,slot,y,ctx->buffers[slot],width,height,Presentation::Filter::Linear,true,&planes);
+  if (!ctx->begin() ||
+      !ctx->presentation.drawPass(ctx->cmd,slot,y,ctx->buffers[slot],width,height,Presentation::Filter::Linear,true,&planes))
+    return false;
   ctx->queue.submitCommands(ctx->cmd.finishList());
+  ctx->queue.signalFence(ctx->movieDone,true);
+  ctx->moviePending=true;
   ctx->queue.presentImage(ctx->chain,slot);
-  ctx->queue.waitIdle();
   return ctx->healthy();
 }
 
@@ -445,14 +474,14 @@ bool IndexedOutput::Present(std::span<const uint32_t> pixels,uint32_t w,uint32_t
   dk::ImageLayout layout;
   dk::ImageLayoutMaker(ctx->device).setDimensions(w,h).setFormat(DkImageFormat_RGBA8_Unorm)
       .setFlags(DkImageFlags_PitchLinear).setPitchStride(pitch).initialize(layout);
-  if (!ctx->reserve(ctx->upload,layout.getSize())) return false;
+  if (!ctx->retireMovie() || !ctx->reserve(ctx->upload,layout.getSize())) return false;
   auto* rows=static_cast<std::byte*>(ctx->upload.getCpuAddr());
   for (uint32_t y=0;y<h;++y) std::memcpy(rows+y*pitch,pixels.data()+y*w,w*4);
   dk::Image image;
   image.initialize(layout,ctx->upload,0);
   const int slot=ctx->queue.acquireImage(ctx->chain);
   if (slot<0 || slot>=2) return false;
-  ctx->begin();
+  if (!ctx->begin()) return false;
   ctx->presentation.draw(ctx->cmd,slot,image,ctx->buffers[slot]);
   // Optional diagnostic readback before the window takes ownership. The
   // normal swap path never requests this extra copy.

@@ -16,6 +16,40 @@ constexpr uint64_t spritePixel=0x1E377F6A4E930920ull;
 constexpr uint64_t oceanPixel=0x2A319919875061EDull;
 constexpr uint64_t oceanVertex=0x949B771EE8BB41AFull;
 constexpr uint64_t oceanNoFetch=0xCE973FA0556DCC08ull;
+// The game marks visible geometry first, then draws stencil-equal fullscreen
+// triangles for friendly, hostile and allied highlights. Zero is the clear value.
+struct Outlines {
+  std::array<uint32_t,256> palette{};
+  std::array<bool,256> written{};
+  bool active=false;
+  bool ready() const { return active; }
+  void mark(const RasterOptions& sc) {
+    const unsigned id=sc.stencilRef&sc.stencilWrite;
+    if (id) {
+      written[id]=true;
+      active|=palette[id]!=0;
+    }
+  }
+  bool color(const Registers& regs,uint64_t ps) {
+    uint32_t rgba;
+    switch (ps) {
+      case 0x4966A6BD6ADF5292ull: rgba=0xff00ffff; break;
+      case 0xBBF2F9DA10FD0AA1ull: rgba=0xff0000ff; break;
+      case 0xF7C4EDA325CB6147ull: rgba=0xffffff00; break;
+      default:return false;
+    }
+    const auto depth=regs.Get<reg::RB_DEPTHCONTROL>();
+    if (!depth.stencil_enable || depth.stencilfunc!=xe::CompareFunction::kEqual) return false;
+    const auto test=regs.Get<reg::RB_STENCILREFMASK>();
+    const unsigned value=test.stencilref&test.stencilmask;
+    if (value) for (unsigned i=1;i<palette.size();++i) {
+      if ((i&test.stencilmask)!=value) continue;
+      palette[i]=rgba;
+      active|=written[i];
+    }
+    return true;
+  }
+};
 struct Material {
   uint8_t texture;
   Pass pass;
@@ -96,6 +130,10 @@ struct Reports {
 // across report boundaries so a long frame at a boundary is still counted.
 struct Pacing {
   uint64_t last=0;
+  unsigned samples=0;
+  uint64_t elapsed=0;
+  bool busy=false;
+  void reset() { last=elapsed=0; samples=0; busy=false; }
   struct Window {
     uint64_t longest=0,lightUs=0,otherUs=0;
     unsigned lights=0,others=0,over50=0,over100=0;
@@ -103,6 +141,14 @@ struct Pacing {
   void presented(uint64_t now,bool refreshed) {
     if (last && now>last) {
       const auto gap=now-last;
+      // Ignore individual loading stalls. Require sustained pressure over
+      // 30 presentations before changing the default shadow interval.
+      elapsed+=std::min<uint64_t>(gap,66667);
+      if (++samples==30) {
+        if (elapsed>38000*30) busy=true;
+        else if (elapsed<35000*30) busy=false;
+        elapsed=samples=0;
+      }
       auto& w=window;
       w.longest=std::max(w.longest,gap);
       w.over50+=gap>=50000;
@@ -129,11 +175,11 @@ struct LightHistory {
       valid=true;
     }
   }
-  bool advance(bool allow) {
+  bool advance(bool allow,bool busy=false) {
     // Consume the successful base draw here, before resetting frame state.
     if (!allow || !ground || !valid) remaining=0;
     else if (reuse()) --remaining;
-    else remaining=2;
+    else remaining=busy ? 3 : 2;
     ground=rendered=false;
     valid=reuse();
     return valid;
@@ -169,6 +215,13 @@ inline std::optional<frame::State> camera(const Registers& regs,Pass pass=Pass::
   // The depth prepass isn't replayed. Rebuild it from the base colour draws,
   // including draws that normally compare equal with a prior prepass.
   const auto depth=regs.Get<reg::RB_DEPTHCONTROL>();
+  if ((pass==Pass::Surface || pass==Pass::Team || pass==Pass::Infantry) &&
+      depth.stencil_enable && depth.stencilfunc==xe::CompareFunction::kAlways &&
+      depth.stencilzpass==xe::StencilOp::kReplace) {
+    const auto stencil=regs.Get<reg::RB_STENCILREFMASK>();
+    state->raster.stencilRef=stencil.stencilref;
+    state->raster.stencilWrite=stencil.stencilwritemask;
+  }
   const unsigned compare=unsigned(depth.zfunc);
   state->raster.depthFunc=(compare==4 || compare==6) ? 6 :
                           (compare==1 || compare==3) ? 3 : sys[2]<0.f ? 6 : 3;
@@ -237,6 +290,30 @@ inline void copyWords(uint32_t* dst,const std::byte* src,unsigned words,xe::Endi
   }
 }
 
+// Cache only small single-stream meshes. The same unit often appears many
+// times with different transforms. Keep the original bytes for exact checks
+// when the guest reuses an address. Constants and indices remain per draw.
+struct MeshCache {
+  struct Layout {
+    unsigned stride=0;
+    xe::Endian endian{};
+    std::array<unsigned,maxAttributes> normals{};
+    bool operator==(const Layout&) const=default;
+  };
+  struct Entry {
+    Layout layout{};
+    std::vector<std::byte> source;
+    std::vector<uint32_t> packed;
+    uint64_t gpu=0;
+    uint32_t batch=0;
+  };
+  std::array<Entry,128> entries{};
+  uint32_t hits=0;
+  Entry& slot(uint32_t address) {
+    return entries[((address>>2)*2654435761u)>>25];
+  }
+};
+
 struct Declaration {
   struct Input {
     unsigned stream,offset;
@@ -250,6 +327,8 @@ struct Declaration {
   unsigned count=0,buffers=0;
   bool tileGrid=false;
   uint64_t vertexProgram=0;
+  MeshCache* cache=nullptr;
+  mutable MeshCache::Entry* cached=nullptr;
 
   static unsigned width(Format format) {
     switch (format) {
@@ -322,24 +401,44 @@ struct Declaration {
   template<class Read>
   bool unpackRange(const Registers& regs,unsigned first,unsigned last,Read&& read,
                    std::vector<uint32_t>& vertices,GenericVertex::Swizzles& swizzles) const {
+    cached=nullptr;
     if (last>65535 || !count || !buffers) return false;
     for (unsigned i=0;i<count;++i) swizzles[i]=attr[i].swizzle;
     if (tileGrid) return grid(regs,read,vertices,first);
-    vertices.clear();
+    unsigned total=0;
     for (unsigned i=0;i<buffers;++i) {
       auto& b=streams[i];
       const auto vf=regs.GetVertexFetch(b.slot);
       const uint64_t skip=uint64_t(first)*b.stride;
       const uint64_t addr=(uint64_t(vf.address)+skip)*4;
-      b.start=unsigned(vertices.size());
+      b.start=total;
       b.words=last*b.stride+b.extent;
       if (vf.type!=xe::FetchConstantType::kVertex || skip+b.words>vf.size ||
           addr+b.words*4>0x100000000ull || b.start+b.words>2*1024*1024) return false;
       const auto data=read(uint32_t(addr),b.words*4);
       if (data.size()!=b.words*4) return false;
-      vertices.resize(b.start+b.words);
-      auto* dest=vertices.data()+b.start;
-      copyWords(dest,data.data(),b.words,vf.endian);
+      total+=b.words;
+      if (cache && buffers==1 && data.size()>=512 && data.size()<=32768) {
+        MeshCache::Layout layout{b.stride,vf.endian,{}};
+        for (unsigned n=0;n<count;++n) {
+          const auto& a=attr[n];
+          if (a.format==Format::k_10_11_11 || a.format==Format::k_11_11_10)
+            layout.normals[n]=1+2*a.offset+unsigned(a.format==Format::k_11_11_10);
+        }
+        cached=&cache->slot(uint32_t(addr));
+        if (cached->layout==layout && cached->source.size()==data.size() &&
+            ui::equalBytes(cached->source.data(),data.data(),data.size())) {
+          ++cache->hits;
+          return true;
+        }
+        cached->gpu=0;
+        cached->layout=layout;
+        cached->source.assign(data.begin(),data.end());
+        if (cached->packed.capacity()<total) cached->packed=std::vector<uint32_t>(total);
+        else cached->packed.resize(total);
+      } else if (vertices.size()<total) vertices.resize(total);
+      auto* dest=cached ? cached->packed.data() : vertices.data()+b.start;
+      copyWords(dest,cached ? cached->source.data() : data.data(),b.words,vf.endian);
       for (unsigned n=0;n<count;++n) {
         const auto& a=attr[n];
         if (a.stream!=i || (a.format!=Format::k_10_11_11 && a.format!=Format::k_11_11_10)) continue;
@@ -349,6 +448,7 @@ struct Declaration {
         if (!done) for (unsigned j=a.offset;j<b.words;j+=b.stride) dest[j]=normal10(dest[j],a.format);
       }
     }
+    if (!cached) vertices.resize(total);
     return true;
   }
 };

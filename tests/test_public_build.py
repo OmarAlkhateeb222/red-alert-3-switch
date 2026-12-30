@@ -25,6 +25,15 @@ class PublicBuildTests(unittest.TestCase):
         self.assertEqual((mode,ms),(0,2000))
         self.assertEqual([sample[k] for k in ("grid_hits","insets","inset_miss","gamma")],[480,60,0,120])
 
+    def test_movie_windows(self):
+        def row(n,changes):
+            return ["[RA3 layers] frames=45 interval_ms=1200",
+                    "[RA3 scene] frames=15",
+                    f"[RA3 perf] video={n} changes={changes} held_copies_saved={n-changes}"]
+        lines=row(4,2)+row(64,30)+row(124,59)+row(125,59)+row(185,59)+row(245,121)
+        self.assertEqual(list(scene_perf.movies(lines)), [(2400,120,57,63),(1200,60,0,60)])
+        self.assertEqual(list(scene_perf.movies(row(5,3)+row(65,31)[:2])), [])
+
     def test_shuffled_units(self):
         with TemporaryDirectory() as temp:
             folder = Path(temp)
@@ -42,6 +51,12 @@ class PublicBuildTests(unittest.TestCase):
                 for bad in [files[:1], files + files[:1]]:
                     with self.assertRaises(ValueError):
                         movie_simd.prepare(folder, bad, folder)
+
+    def test_reconstruction_jobs_and_stores(self):
+        for job in ("82986820", "829869E8"):
+            self.assertIn(job, movie_simd.WORKERS)
+            with self.assertRaisesRegex(ValueError, "store layout"):
+                movie_simd.reconstruct("{ // mflr r12\nreturn; }", job)
 
     def test_changed_worker_fails_before_rewriting(self):
         for address in movie_simd.WORKERS:

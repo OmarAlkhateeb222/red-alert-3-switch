@@ -8,6 +8,37 @@ from pathlib import Path
 PACING = ("max_us", "ge50", "ge100", "light_n", "light_us", "other_n", "other_us")
 COAST = ("water", "fallback", "tracks")
 RENDER = ("grid_hits", "insets", "inset_miss", "gamma")
+DETAIL = ("marks", "highlight_tests", "outlines", "sky", "mesh_hits")
+
+
+def movies(lines):
+    """Yield contiguous full movie windows. A change is not a media timestamp."""
+    keys = ("video", "changes", "held_copies_saved")
+    previous = None
+    ms = elapsed = flips = changes = saved = 0
+    for line in lines:
+        if "[RA3 layers]" in line:
+            match = re.search(r"\binterval_ms=(\d+)", line)
+            ms = int(match[1]) if match else 0
+        if "[RA3 perf]" not in line:
+            continue
+        fields = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)\b", line)}
+        current = tuple(fields[k] for k in keys) if all(k in fields for k in keys) else None
+        valid = False
+        if previous and current and ms:
+            n, changed, held = (a-b for a,b in zip(current,previous))
+            valid = n == 60 and 0 <= changed <= n and 0 <= held <= n
+            if valid:
+                elapsed += ms
+                flips += n
+                changes += changed
+                saved += held
+        if not valid and flips:
+            yield elapsed, flips, changes, saved
+            elapsed = flips = changes = saved = 0
+        previous, ms = current, 0
+    if flips:
+        yield elapsed, flips, changes, saved
 
 
 def intervals(lines):
@@ -27,7 +58,7 @@ def intervals(lines):
             previous = current = None
         elif kind == "layers":
             current = {"ms": values.get("interval_ms", 0)}
-            current.update((k, values[k]) for k in RENDER if k in values)
+            current.update((k, values[k]) for k in RENDER+DETAIL if k in values)
             if "frames" in values:
                 current["presented"] = values["frames"]
         elif current is not None and kind == "scene":
@@ -62,6 +93,8 @@ def intervals(lines):
                             delta.update(coast)
                     if all(k in previous and k in current and current[k]>=previous[k] for k in RENDER):
                         delta.update((k, current[k]-previous[k]) for k in RENDER)
+                    if all(k in previous and k in current and current[k]>=previous[k] for k in DETAIL):
+                        delta.update((k, current[k]-previous[k]) for k in DETAIL)
                     yield mode, current["ms"], delta
             previous, current = current, None
 
@@ -95,6 +128,10 @@ def summarize(path, segments=False):
         if rendered:
             print(f"    in {len(rendered)} intervals  " +
                   "  ".join(f"{k}={sum(d[k] for d in rendered)}" for k in RENDER))
+        detail = [d for _, d in samples if "mesh_hits" in d]
+        if detail:
+            print(f"    in {len(detail)} intervals  " +
+                  "  ".join(f"{k}={sum(d[k] for d in detail)}" for k in DETAIL))
         timed = [d for _, d in samples if "max_us" in d]
         if timed:
             total = {k: sum(d[k] for d in timed) for k in PACING}
@@ -109,9 +146,18 @@ def summarize(path, segments=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--movies", action="store_true", help="Report full-screen movie cadence only (0.25.0+)")
     parser.add_argument("--segments", action="store_true",
                         help="Separate gameplay stretches divided by a full 60-swap break")
     parser.add_argument("logs", type=Path, nargs="+")
     args = parser.parse_args()
     for log in args.logs:
-        summarize(log, args.segments)
+        if args.movies:
+            with log.open(encoding="utf-8", errors="replace") as lines:
+                groups = list(movies(lines))
+            print(log, f"complete movie segments={len(groups)}")
+            for ms, flips, changed, saved in groups:
+                print(f"  elapsed={ms/1000:.2f}s  flips={flips}  image changes={changed}  "
+                      f"changes/s={1000*changed/ms:.2f}  redundant copies avoided={saved}")
+        else:
+            summarize(log, args.segments)

@@ -76,6 +76,10 @@ def fixtures():
         yield "829865C8", (out,src+(i & 1)*8,residual,STRIDE), data, 0
         yield "82986820", (out,residual,STRIDE), data, 0
         yield "829869E8", (residual,src,out,STRIDE), data, 0
+        for dest, step in ((out,32), (out,80), (out,256), (dst+i,124), (dst+i,128)):
+            yield "829865C8", (dest,source,residual,step), data, 0
+            yield "82986820", (dest,residual,step), data, 0
+            yield "829869E8", (residual,src,dest,step), data, 0
         # Contiguous and offset rows, nonstandard weights (fallback), and
         # the shortest/longest guarded loop lengths on every byte alignment.
         struct.pack_into(">4f", data, 0x48000, .7, .3, 0, 0)

@@ -105,6 +105,8 @@ with TemporaryDirectory(dir="out") as temp:
         vertex=Path(temp)/"grid.vert"
         import world_effects
         fragments=world_effects.generate(Path(temp))
+        shaders=Path("ra3_nvk/src/gpu/shaders")
+        subprocess.run([gpu,shaders/"present.vert",shaders/"outline.frag","--outline"],check=True,timeout=20)
         host=args.effects/"runtime-depth/host"
         for vs,ps,mode in (("BEECAB170DC8D7A4","0562B42EC70DC083","--inset"),
                            ("A09D15C344237F6B","A485E7DB21092E79","--tint")):

@@ -16,7 +16,7 @@ struct LiveTexture {
 };
 
 class LiveBatch {
-  static constexpr uint32_t capacity=12*1024*1024;
+  static constexpr uint32_t capacity=16*1024*1024;
   using Table=TranslatedDraw::Table;
   // Descriptors have unique indices for the entire command list and are all
   // populated before submit. Never overwrite a slot until the queue retires it.
@@ -30,6 +30,7 @@ class LiveBatch {
   dk::UniqueCmdBuf cmd;
   unsigned used=0,draws=0;
   uint32_t submissions=0;
+  bool uiOnly=true;
 
   static uint32_t align(uint32_t n) { return (n+255u)&~255u; }
   DkBufExtents put(const void* src,uint32_t size) {
@@ -43,6 +44,7 @@ class LiveBatch {
     if ((used+bytes>capacity || draws>=Table::count) && !flush()) return false;
     if (!draws) {
       used=reserved;
+      uiOnly=true;
       color=depth=nullptr;
       cmd.clear();
       cmd.addMemory(commands,0,commands.getSize());
@@ -91,12 +93,21 @@ class LiveBatch {
     device=d;
     queue=q;
     data=dk::MemBlockMaker(d,capacity).create();
-    commands=dk::MemBlockMaker(d,2*1024*1024).create();
+    commands=dk::MemBlockMaker(d,3*1024*1024).create();
     if (!data || !commands) return false;
     cmd=dk::CmdBufMaker(d).create();
     return bool(cmd);
   }
   uint32_t batches() const { return submissions; }
+  // A full-screen movie replaces the offscreen UI. Drop only an unfinished
+  // UI list. Uploads, depth draws and scene copies must still be submitted.
+  bool beforeMovie() {
+    if (!draws || !uiOnly) return flush();
+    cmd.clear();
+    used=draws=0;
+    color=depth=nullptr;
+    return true;
+  }
   // When presenting, the caller appends the display pass on the same queue
   // and waits before any command, descriptor or upload storage is reused.
   bool flush(bool wait=true) {
@@ -109,10 +120,48 @@ class LiveBatch {
     return !queue.isInErrorState();
   }
 
+  // The stencil attachment becomes read-only for this draw. Keep the
+  // silhouette in the existing list, before HUD geometry can cover it.
+  bool outline(const dk::Image& target,const dk::Image& z,const Program& vertex,
+               const Program& pixel,const world::Outlines& selection) {
+    if (!begin(sizeof(selection.palette))) return false;
+    uiOnly=false;
+    const auto colors=put(selection.palette.data(),sizeof(selection.palette));
+    dk::ImageDescriptor ids{};
+    ids.initialize(dk::ImageView(z).setDsSource(DkDsSource_Stencil));
+    dk::SamplerDescriptor sampler{};
+    sampler.initialize(dk::Sampler{}.setFilter(DkFilter_Nearest,DkFilter_Nearest));
+    auto* base=static_cast<uint8_t*>(data.getCpuAddr());
+    const auto imageIndex=draws*Table::images;
+    std::memcpy(base+imageIndex*sizeof(ids),&ids,sizeof(ids));
+    std::memcpy(base+samplerOffset+draws*sizeof(sampler),&sampler,sizeof(sampler));
+    dk::ImageView dst(target);
+    cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image|DkInvalidateFlags_Descriptors);
+    cmd.bindRenderTargets({&dst});
+    cmd.setViewports(0,{DkViewport{0,0,float(screen::width),float(screen::height),0,1}});
+    cmd.setScissors(0,{DkScissor{0,0,screen::width,screen::height}});
+    cmd.bindRasterizerState(dk::RasterizerState{}.setCullMode(DkFace_None));
+    cmd.bindDepthStencilState(dk::DepthStencilState{}.setDepthTestEnable(false).setDepthWriteEnable(false));
+    cmd.bindColorWriteState(dk::ColorWriteState{});
+    cmd.bindColorState(dk::ColorState{});
+    cmd.bindVtxAttribState(nullptr);
+    cmd.bindVtxBufferState(nullptr);
+    cmd.bindImageDescriptorSet(data.getGpuAddr(),Table::images*Table::count);
+    cmd.bindSamplerDescriptorSet(data.getGpuAddr()+samplerOffset,Table::count);
+    cmd.bindShaders(DkStageFlag_GraphicsMask,{&vertex.shader,&pixel.shader});
+    cmd.bindUniformBuffers(DkStage_Fragment,0,{colors});
+    cmd.bindTextures(DkStage_Fragment,0,{dkMakeTextureHandle(imageIndex,draws)});
+    cmd.draw(DkPrimitive_Triangles,3,1,0,0);
+    color=depth=nullptr;
+    ++draws;
+    return true;
+  }
+
   // Capture the scene once before the first ocean patch. The following
   // patches must never refract water drawn by an earlier patch.
   bool snapshot(const dk::Image& target,const dk::Image& z,dk::Image& scene,dk::Image& floor) {
     if (!begin(0)) return false;
+    uiOnly=false;
     const DkImageRect rect{0,0,0,screen::width,screen::height,1};
     cmd.barrier(DkBarrier_Full,DkInvalidateFlags_Image);
     cmd.copyImage(dk::ImageView(target),rect,dk::ImageView(scene),rect);
@@ -128,6 +177,7 @@ class LiveBatch {
     const auto& tf=tex.source.descriptor;
     const unsigned w=tf.size_2d.width+1,h=tf.size_2d.height+1;
     if (pixels.empty() || pixels.size_bytes()>capacity || !begin(align(pixels.size_bytes()))) return false;
+    uiOnly=false;
     const unsigned imageBytes=pixels.size_bytes();
     DkImageFormat format=DkImageFormat_RGBA8_Unorm;
     unsigned expected=w*h*4;
@@ -176,13 +226,15 @@ class LiveBatch {
               std::span<const dk::ImageDescriptor* const> extra={},
               std::span<const uint32_t> grid={},bool pixelBank=false) {
     if (!extra.empty() && (!second || (extra.size()!=1 && extra.size()!=3 && extra.size()!=4))) return false;
-    const auto vertices=grid.empty() ? std::span<const uint32_t>(src.vertices) : grid;
+    auto* mesh=decl ? decl->cached : nullptr;
+    const auto vertices=grid.empty() ? std::span<const uint32_t>(mesh ? mesh->packed : src.vertices) : grid;
     if (!src.fetch || vertices.empty() || src.indices.empty() ||
         vertices.size()>2*1024*1024 || src.indices.size()>65535 ||
         !dst.vertex.shader.isValid() || !dst.pixel.shader.isValid() ||
         (!tex && second) || (tex && !tex->storage)) return false;
     const unsigned vb=vertices.size_bytes(), ib=src.indices.size()*2;
     if (!begin(align(vb)+align(ib)+4096+768+(pixelBank ? 4096 : 0))) return false;
+    if (decl || dst.depth) uiOnly=false;
     const auto imageSet=data.getGpuAddr(),samplerSet=imageSet+samplerOffset;
     if (tex) {
       const auto& tf=tex->source.descriptor;
@@ -202,8 +254,15 @@ class LiveBatch {
       tex->lastBatch=submissions;
     }
     const auto vertexBank=put(src.vertexConstants.data(),4096);
+    // A flush in begin() invalidates all offsets, so check the batch here.
+    DkBufExtents geometry{};
+    if (mesh && mesh->gpu && mesh->batch==submissions) geometry={mesh->gpu,vb};
+    else {
+      geometry=put(vertices.data(),vb);
+      if (mesh) { mesh->gpu=geometry.addr; mesh->batch=submissions; }
+    }
     TranslatedDraw draw{
-      put(vertices.data(),vb),put(src.indices.data(),ib),
+      geometry,put(src.indices.data(),ib),
       {pixelBank ? put(src.pixelConstants.data(),4096) : vertexBank,put(dst.system.data(),256)},
       imageSet,samplerSet,
       dst.width,dst.height,vertexBank,put(src.fetch->data(),512),dst.raster,second!=nullptr,

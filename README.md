@@ -1,14 +1,23 @@
 # Command & Conquer: Red Alert 3 on Nintendo Switch
 
-**Community port · 0.24.0 · Xbox 360 EN/ES · 720p**
+**Community port · 0.25.0 test build · Xbox 360 EN/ES · 720p**
 
 [Install](#installation) · [Build on Windows](BUILD.md) · [Known issues](#known-issues) · [Contribute](CONTRIBUTING.md) · [Credits](THIRD_PARTY.md)
 
 I finally got Red Alert 3 running on my Switch! I used GPT-6.3 Astra with extra-high reasoning to help build and debug this fork. It cost me a lot, lol. Watching the tanks roll across the tutorial map made it worth it.
 
-**Campaign update · 0.24.0** — I finished the first Soviet mission on my Switch! The commander video now appears beside the minimap. The voice and lip movements still drift out of sync.
+**Campaign update · 0.24.0** — I finished the first Soviet mission on my Switch! The commander video now appears beside the minimap. I noticed voices getting ahead of the picture in full-screen movies only.
 
 The handheld run averaged **21.75 FPS** across 9,900 gameplay frames at 1280×720. The renderer submitted 1,307 commander video draws with no rejected draws in those intervals. Earlier gameplay reached about 25–30 FPS in lighter scenes. Performance varies by map, camera position and army size.
+
+**What to test in 0.25.0**
+
+- Watch a full-screen conversation for at least 30 seconds. The player now skips redundant frame copies and lets the decoder continue while the GPU finishes the picture. Audio timing is unchanged.
+- Select a soldier or tank and then deselect it. The renderer uses the game's selection masks to draw a yellow edge around the model before drawing the HUD.
+- Rotate the camera over the coast. The water shader can now use the tiled sky reflection map seen in the Soviet mission.
+- Compare fights at the same camera angle and army size. The renderer reuses unchanged meshes and refreshes default shadows every fourth frame under sustained load, returning to every third frame when performance recovers.
+
+These changes still need a Switch playtest. The performance figures above are from 0.24.0.
 
 This project builds on [Fishnoop/ra3-nx](https://github.com/Fishnoop/ra3-nx). It translates Xbox 360 PowerPC code to ARM64 ahead of time using ReXGlue and renders with deko3D. This fork adds its own renderer, settings overlay, Windows build tools and tests. Its version numbers are independent of upstream.
 
@@ -57,10 +66,9 @@ Use the **packaged** `game/default.xex` from the local build. Replacing it with 
 ## Known issues
 
 - Frame rate sometimes drops during fights.
-- Commander video can fall out of sync with dialogue.
-- Selected units are missing the yellow outline seen on Xbox 360.
+- Full-screen dialogue can drift out of sync. The commander inset is working in the first Soviet mission.
+- Selection borders need checking across unit types and factions.
 - Some text colors are wrong or difficult to read.
-- Opening movies can stutter or lose audio sync. The 0.23.0 decoder changes still need timing checks on hardware.
 - Water and reflections are approximations. Full campaign completion and every map remain unverified.
 
 ## For developers

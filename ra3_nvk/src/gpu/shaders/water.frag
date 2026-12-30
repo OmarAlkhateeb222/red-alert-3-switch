@@ -64,7 +64,10 @@ void main() {
             shadow=mix(.60,1.,step(q.z-.0005,texelFetch(shadows,ivec2(q.xy*1023.),0).r));
     }
 #ifdef WATER_SKY
-    sky+=pow(clamp(texture(environment,r).rgb,0.,1.),vec3(2.2))*sun*2.;
+    // Sample the map's linear HDR sky. Bound highlights without flattening
+    // the reflected clouds into a solid band at grazing angles.
+    vec3 reflection=clamp(texture(environment,r).rgb,0.,8.)*sun;
+    sky=mix(sky,reflection/(.65+.55*reflection),.84);
 #endif
 #endif
     float glint=pow(max(0.,dot(r,normalize(vec3(.32,.53,.79)))),92.);
@@ -72,7 +75,7 @@ void main() {
     vec3 sea=mix(shallow,deep,1.-exp2(-depth*.028));
     sea*=1.+.33*normal.x+.18*normal.y+.035*swell.x;
     sea=mix(seabed,sea,clamp(1.-exp2(-depth*.067),.13,.98));
-    float fresnel=.07+.63*(1.-facing)*(1.-facing);
+    float fresnel=.12+.72*(1.-facing)*(1.-facing);
     vec3 lit=mix(sea,sky,fresnel)+sun*glint*.62;
     color=vec4(shadow*mix(lit,vec3(.88,.96,1.)*sun,foam),
 #ifdef WATER_COAST

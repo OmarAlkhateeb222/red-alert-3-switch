@@ -187,14 +187,14 @@ struct Atlas {
   std::vector<std::byte> bytes;
   uint64_t used=0;
 
-  // FXOceanCubeMap has six contiguous, linear 128x128 FP16 faces. The
+  // FXOceanCubeMap has six contiguous 128x128 FP16 faces. The
   // remaining levels live at a different address. Never treat them as faces.
   template<class Read>
   bool oceanCube(Fetch tf,Read&& read,IndexedUpload& out,bool resident) {
     if (tf.type!=xe::FetchConstantType::kTexture || !tf.base_address ||
-        tf.dimension!=xe::DataDimension::kCube || tf.tiled || tf.stacked ||
+        tf.dimension!=xe::DataDimension::kCube || tf.size_2d.stack_depth!=5 || tf.stacked ||
         tf.size_2d.width!=127 || tf.size_2d.height!=127 || tf.pitch!=4 ||
-        tf.format!=screen::Format::k_16_16_16_16_FLOAT || tf.endianness!=xe::Endian::kNone ||
+        tf.format!=screen::Format::k_16_16_16_16_FLOAT ||
         tf.mip_min_level) return false;
     constexpr unsigned length=128*128*6*8;
     auto src=read(uint32_t(tf.base_address)<<12,length);
@@ -205,7 +205,20 @@ struct Atlas {
     bytes.assign(src.begin(),src.end());
     descriptor=tf;
     out.rgba.resize(length/4);
-    std::memcpy(out.rgba.data(),src.data(),length);
+    if (!tf.tiled && tf.endianness==xe::Endian::kNone) {
+      std::memcpy(out.rgba.data(),bytes.data(),length);
+      return true;
+    }
+    for (unsigned y=0;y<128;++y) for (unsigned x=0;x<128;++x) {
+      const unsigned offset=tf.tiled ? rex::graphics::texture_util::GetTiledOffset2D(x,y,128,3) : 8*(128*y+x);
+      for (unsigned face=0;face<6;++face) {
+        uint32_t pair[2];
+        std::memcpy(pair,bytes.data()+face*128*128*8+offset,8);
+        auto* dst=out.rgba.data()+2*(face*128*128+y*128+x);
+        dst[0]=xe::GpuSwap(pair[0],tf.endianness);
+        dst[1]=xe::GpuSwap(pair[1],tf.endianness);
+      }
+    }
     return true;
   }
 

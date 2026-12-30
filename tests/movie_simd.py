@@ -6,6 +6,8 @@ import re
 # Worker and exact generated body. Recheck new translations before using
 # register lifetimes or matching instructions by the original VMX comments.
 WORKERS = {
+    "82986820": "370fb0358ed8fa1654cccf96c049be4317a5365bac4e0b7072f41c0b87b844b6",
+    "829869E8": "a2ed30e3be393efd6d624fb1a65a3bd1b0c26547f5cf4389bfc691973465e0f5",
     "82986FB8": "6f0e79032b37f9f3b9cd4bf58d2285d084ba7a678fc911d8bf59c1a4f6254944",
     "82986C28": "1d323f4f82ddc9d3427654d7fa3ab65acd689478f8c9e5c74d6e2c7dfb2d12c5",
     "82986CE0": "24fe1b7806a02993083c2aa27e3476db7465de77a08d24393354e9f742adde05",
@@ -13,7 +15,7 @@ WORKERS = {
 }
 
 OPS = ("vsraw128", "vaddsws", "vsubsws", "vcfpsxws128", "vcfpuxws128", "vcuxwfp128",
-       "vpkuwus128", "vperm128")
+       "vpkuwus128", "vperm128", "vaddshs", "vpkshus128")
 PATTERN = re.compile(r"// (" + "|".join(OPS) +
                      r") v(\d+),v(\d+),v?(\d+)(?:,v(\d+))?\n.*?(?=\n(?:\t//|loc_))", re.S)
 
@@ -44,6 +46,11 @@ def neon(match, local):
         # order inside each input. Ignore the high three control bits.
         return (f"vst1q_u8({dst}.u8, vqtbl2q_u8(uint8x16x2_t{{{{vld1q_u8({a}.u8),vld1q_u8({b}.u8)}}}},"
                 f"veorq_u8(vandq_u8(vld1q_u8({ctl}.u8),vdupq_n_u8(31)),vdupq_n_u8(15))));")
+    if op == "vaddshs":
+        return f"vst1q_s16({dst}.s16,vqaddq_s16(vld1q_s16({a}.s16),vld1q_s16({b}.s16)));"
+    if op == "vpkshus128":
+        return (f"vst1q_u8({dst}.u8,vcombine_u8(vqmovun_s16(vld1q_s16({b}.s16)),"
+                f"vqmovun_s16(vld1q_s16({a}.s16))));")
     if op == "vpkuwus128":
         # Low half comes from the second operand in the host lane order.
         return (f"vst1q_u16({dst}.u16, vcombine_u16(vqmovn_u32(vld1q_u32({b}.u32)),"
@@ -65,18 +72,40 @@ def neon(match, local):
     return f"vst1q_s32({dst}.s32,{expr});"
 
 
-def local_block(body, start, end):
+def local_block(body, start, end, *, reconstruction=False):
     """Keep intermediate VMX registers local to a straight-line IDCT path."""
     begin = body.index(start) + len(start)
     finish = body.index(end, begin)
     block = body[begin:finish]
-    if any(word in block for word in ("goto ", "loc_", "return;", "__imp__")):
+    if any(word in block for word in ("return;", "__imp__")) or (
+            not reconstruction and ("goto " in block or "loc_" in block)):
         raise ValueError("Unexpected control flow in movie transform")
     registers = sorted(set(re.findall(r"ctx\.(v\d+)\b", block)))
     load = "".join(f"\n\tauto tmp_{v}=ctx.{v};" for v in registers)
     save = "".join(f"\n\tctx.{v}=tmp_{v};" for v in registers)
     block = re.sub(r"ctx\.(v\d+)\b", r"tmp_\1", block)
     return body[:begin] + "\n\t{" + load + block + save + "\n\t}\n" + body[finish:]
+
+
+def reconstruct(body, address):
+    """Each aligned eight-pixel row uses the same two VMX word lanes."""
+    dst, step = {"82986820": (3, 5), "829869E8": (5, 6)}[address]
+    body = local_block(body, "// mflr r12", "return;", reconstruction=True)
+    marker = "3 - ((ea & 0xF) >> 2)"
+    parts = body.split(marker)
+    if len(parts)-1 != (32 if dst == 5 else 28):
+        raise ValueError("Unexpected reconstruction store layout")
+    # On a misaligned destination or a nonuniform stride preserve the exact
+    # address-based lane selection. The common cases have no dynamic indexing.
+    body = parts[0] + "".join(f"(lane==4 ? {marker} : lane-{i%2})" + tail
+                             for i, tail in enumerate(parts[1:]))
+    return f"""{{
+        auto rows = [&]<unsigned lane>() {body};
+        if ((ctx.r{dst}.u32 & 7u) || (ctx.r{step}.u32 & 15u)) rows.template operator()<4>();
+        else if (ctx.r{dst}.u32 & 8u) rows.template operator()<1>();
+        else rows.template operator()<3>();
+    }}
+    """
 
 
 def interpolate(body, address):
@@ -165,6 +194,10 @@ def lower(address, text):
     if address == "82986FB8":
         body = local_block(body, "if (cr6.gt) goto loc_82988660;", "// b 0x82989358")
         body = local_block(body, "loc_82988660:", "loc_82989358:")
+    elif address in ("82986820", "829869E8"):
+        # Both alignment branches converge before the common return. Retain
+        # vector temporaries across all eight rows and commit them only once.
+        body = reconstruct(body, address)
     else:
         body = interpolate(body, address)
     print(f"Movie job {address} NEON operations", dict(counts), flush=True)

@@ -77,6 +77,12 @@ struct Plane {
   }
   // Game movie planes start at the bottom. Snapshot before the decoder
   // reuses them. The observed 720p frames have native order and padded UV.
+  bool matches(const uint8_t* dest,unsigned w,unsigned h) const {
+    if (tiled || flip) return false;
+    for (unsigned y=0;y<h;++y,dest+=w)
+      if (std::memcmp(dest,bytes.data()+(h-1-y)*pitch,w)) return false;
+    return true;
+  }
   void copyTopDown(uint8_t* dest,unsigned w,unsigned h) const {
     for (unsigned y=0;y<h;++y,dest+=w) {
       const unsigned srcY=h-1-y;
@@ -208,6 +214,7 @@ struct IntroTiming {
   }
 };
 struct Frame {
+  bool repeated=false;
   std::vector<uint32_t> pixels;
   std::vector<uint8_t> yuv;
   ColorMatrix matrix{};
@@ -215,6 +222,7 @@ struct Frame {
   Fetch imageFetch{};
   std::vector<std::byte> imageBytes;
   void reset() {
+    repeated=false;
     source=Source::None;
     if (imageBytes.empty()) pixels.clear();
   }
@@ -230,7 +238,7 @@ struct Frame {
   }
 
   template<class Read>
-  bool capture(const Registers& regs,uint64_t pixelKey,Read&& read) {
+  bool capture(const Registers& regs,uint64_t pixelKey,Read&& read,std::span<const uint8_t> previous={}) {
     const auto first=regs.GetTextureFetch(0);
     if (first.type!=xe::FetchConstantType::kTexture || first.size_2d.width+1u!=width) return false;
     if (first.format==Format::k_8 || first.format==Format::k_8_A || first.format==Format::k_8_B) {
@@ -246,6 +254,12 @@ struct Frame {
         pixels.clear();
       }
       matrix=ColorMatrix::from(regs);
+      // A held frame at 50 flips/s does not need a second 1.38 MB snapshot.
+      // Compare all visible bytes, including both chroma planes, before reuse.
+      repeated=previous.size()==width*height*3/2 && y->matches(previous.data(),width,height) &&
+               u->matches(previous.data()+width*height,width/2,height/2) &&
+               v->matches(previous.data()+width*height*5/4,width/2,height/2);
+      if (repeated) { source=Source::Video; return true; }
       yuv.resize(width*height*3/2);
       y->copyTopDown(yuv.data(),width,height);
       u->copyTopDown(yuv.data()+width*height,width/2,height/2);
@@ -291,7 +305,13 @@ struct MovieHistory {
   void reset() { last.clear(); held=0; }
   bool matches(const Frame& frame) const {
     return !last.empty() && frame.source==Source::Video &&
-           frame.matrix.normalized()==matrix && last==frame.yuv;
+           frame.matrix.normalized()==matrix && (frame.repeated || last==frame.yuv);
+  }
+  void restore(Frame& frame) {
+    if (frame.repeated) {
+      frame.yuv.swap(last);
+      frame.repeated=false;
+    }
   }
   void remember(Frame& frame) {
     held=0;

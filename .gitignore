@@ -102,6 +102,7 @@ __pycache__/
 !/ra3_nvk/src/gpu/world_draw.h
 !/ra3_nvk/src/gpu/live_batch.h
 !/ra3_nvk/src/gpu/shaders/movie.frag
+!/ra3_nvk/src/gpu/shaders/outline.frag
 !/ra3_nvk/src/gpu/shaders/surface.frag
 !/ra3_nvk/src/gpu/shaders/terrain.frag
 !/ra3_nvk/src/gpu/shaders/terrain_overlay.frag

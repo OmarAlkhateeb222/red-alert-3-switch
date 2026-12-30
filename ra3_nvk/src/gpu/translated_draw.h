@@ -16,7 +16,7 @@ struct NativeVertices {
 struct TranslatedDraw {
   enum class Clear { None,Color,Depth,ColorDepth,Light };
   struct Table {
-    static constexpr unsigned count=512;
+    static constexpr unsigned count=768;
     static constexpr unsigned images=6;
     unsigned slot;
     bool sameTarget,textured;
@@ -80,7 +80,8 @@ struct TranslatedDraw {
       }
       if (clear!=Clear::Color) {
         cmd.bindDepthStencilState(dk::DepthStencilState{}.setDepthWriteEnable(true));
-        cmd.clearDepthStencil(true,sc.depthFunc==6 ? 0.f : 1.f,0,0);
+        cmd.setStencil(DkFace_FrontAndBack,255,0,255);
+        cmd.clearDepthStencil(true,sc.depthFunc==6 ? 0.f : 1.f,255,0);
       }
     }
     cmd.setScissors(0, {sc.width ? DkScissor{sc.x,sc.y,sc.width,sc.height} : DkScissor{0,0,width,height}});
@@ -88,8 +89,16 @@ struct TranslatedDraw {
     const auto cull=sc.cull==Cull::Back ? DkFace_Back : sc.cull==Cull::Front ? DkFace_Front : DkFace_None;
     cmd.bindRasterizerState(dk::RasterizerState{}.setCullMode(cull)
                             .setFrontFace(sc.clockwise ? DkFrontFace_CW : DkFrontFace_CCW));
-    cmd.bindDepthStencilState(dk::DepthStencilState{}.setDepthTestEnable(depth!=nullptr)
-                              .setDepthWriteEnable(sc.depthWrite).setDepthCompareOp(compare[sc.depthFunc]));
+    dk::DepthStencilState depthState{};
+    depthState.setDepthTestEnable(depth!=nullptr).setDepthWriteEnable(sc.depthWrite)
+              .setDepthCompareOp(compare[sc.depthFunc]);
+    if (depth && sc.stencilWrite) {
+      depthState.setStencilTestEnable(true).setStencilFrontPassOp(DkStencilOp_Replace)
+                .setStencilBackPassOp(DkStencilOp_Replace).setStencilFrontCompareOp(DkCompareOp_Always)
+                .setStencilBackCompareOp(DkCompareOp_Always);
+      cmd.setStencil(DkFace_FrontAndBack,sc.stencilWrite,sc.stencilRef,255);
+    }
+    cmd.bindDepthStencilState(depthState);
     cmd.bindColorWriteState(dk::ColorWriteState{}.setMask(0,sc.writeMask));
     using Blend=RasterOptions::Blend;
     cmd.bindColorState(dk::ColorState{}.setBlendEnable(0,sc.blend!=Blend::Replace));

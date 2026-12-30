@@ -82,7 +82,7 @@ bool DekoIndexedProcessor::SetupContext() {
   viewChanged=false;
   insetDraws=insetMisses=gammaDraws=0;
   video.reset();
-  repeats=padding=0;
+  repeats=padding=movieChanges=heldCopies=0;
   masked=details=0;
   rejectedGrids=0;
   light={};
@@ -109,6 +109,8 @@ bool DekoIndexedProcessor::SetupContext() {
   lastTick=0;
   terrainDraws=modelDraws=worldFrames=shadowDraws=effects=0;
   waterDraws=waterFallbacks=trackDraws=0;
+  marks=highlightTests=outlined=reflected=0;
+  outlines={};
   pending.reset();
   opened=output.Open(programs,stream);
   if (!opened) {
@@ -133,8 +135,15 @@ void DekoIndexedProcessor::ShutdownContext() {
   for (auto& atlas:atlases) atlas={};
   for (auto& plane:insetTextures) plane={};
   grids={};
+  meshes={};
   stream.close();
   output.Close();
+}
+
+void DekoIndexedProcessor::compositeOutlines() {
+  if (!haveWorld || !outlines.ready()) return;
+  if (output.Outline(outlines)) ++outlined;
+  outlines={};
 }
 
 const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>& material) {
@@ -189,6 +198,7 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
       // Only the sRGB track variant raises sampled RGB to pixel c255.x.
       state->system[11]=pixelKey_==world::spritePixel ? 2.2f : 1.f;
     }
+    if (!material->effect() && !material->terrain() && !ocean) native.cache=&meshes;
     if (!ui::geometry(regs,native,read,src,material->effect() || ocean,false,material->strips())) return "mesh";
     if (material->terrain() || (ocean && light.reuse())) light.terrain(src.vertexConstants);
     if (native.tileGrid && !reportedGrid) {
@@ -360,6 +370,7 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     output.SampleLayer("before-ui",worldFrames);
     sampled=true;
   }
+  if (!material) compositeOutlines();
   if (!output.DrawLayer(id,*state,src,slot,mask,!haveUi,program,material ? &native : nullptr,
                        material ? &*material : nullptr,sky,grid,pixelKey_)) {
     output.Flush();
@@ -384,6 +395,7 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   if (material->pass==world::Pass::Tracks) { ++trackDraws; return "tracks"; }
   if (material->water()) {
     haveWorld=true;
+    if (sky) ++reflected;
     ++waterDraws;
     if (!slot) ++waterFallbacks;
     return slot ? "ocean" : "ocean-fallback";
@@ -395,6 +407,10 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   haveModels|=!material->terrain();
   if (material->overlay()) ++details;
   if (material->terrain()) { ++terrainDraws; return "terrain"; }
+  if (state->raster.stencilRef&state->raster.stencilWrite) {
+    outlines.mark(state->raster);
+    ++marks;
+  }
   ++modelDraws;
   return "model";
 }
@@ -417,12 +433,17 @@ bool DekoIndexedProcessor::CaptureScreen(rex::graphics::xenos::PrimitiveType pri
   const bool extended=strips || pixelKey_==world::spritePixel || smallMovie;
   const bool triangles=ui::candidate(regs,primitive,count,indexed,explicitMode,extended,strips || smallMovie);
   if (!full && !triangles && !strips) return false;
+  if (triangles && !indexed && count==3 && pending.source==screen::Source::None &&
+      outlines.color(regs,pixelKey_)) {
+    ++highlightTests;
+    return true;
+  }
   bool captured=false;
   const char* result="other";
   if (full && !extended && (pixelKey_==screen::videoPixel || primitive==screen::xe::PrimitiveType::kQuadList)) {
     captured=pending.capture(regs,pixelKey_,[&](uint32_t a,size_t n) {
       return mapPhysicalRead(*memory_,a,n);
-    });
+    },video.last);
     result=captured ? "screen" : "texture";
   } else if (triangles && pending.source==screen::Source::None) {
     // Don't decode meshes, textures or diagnostic signatures for redundant
@@ -516,9 +537,12 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
   if (!gridTrace.empty()) saveTrace(gridTrace,worldFrames);
   const bool presentUi=pending.source==screen::Source::None && haveUi &&
                        width==screen::width && height==screen::height;
-  if (!presentUi && !output.Flush()) {
+  const bool fullMovie=pending.source==screen::Source::Video && !haveWorld &&
+                       width==screen::width && height==screen::height;
+  if (!presentUi && !(fullMovie ? output.BeforeMovie() : output.Flush())) {
+    outlines={};
     light={};
-    pacing.last=0;
+    pacing.reset();
     output.EndShadowFrame();
     std::fprintf(stderr,"[RA3 boot] batch flush failed\n");
     pending.reset();
@@ -536,12 +560,15 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
     if (kind==screen::Source::Video) {
       const bool menu=ra3::overlay::IsOpen();
       const bool changed=!video.matches(pending);
+      heldCopies+=pending.repeated;
       if (!menu && !changed && video.held<4) {
         ++video.held;
         ++repeats;
         ok=true;
       } else {
+        video.restore(pending);
         ok=output.PresentMovie(pending);
+        if (ok && changed && !menu) ++movieChanges;
         if (ok && !menu) video.remember(pending);
         else video.reset();
       }
@@ -553,6 +580,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
     if (ok && kind==screen::Source::Video && !movies++)
       std::fprintf(stderr,"[RA3 boot] first three-plane movie frame presented\n");
   } else if (presentUi) {
+    compositeOutlines();
     if (traceLayers) {
       if (haveInfantry && (++infantryFrames==90 || infantryFrames==450))
         output.SampleLayer("infantry",infantryFrames);
@@ -572,16 +600,17 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
   }
   if (presentedWorld)
     pacing.presented(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count(),light.rendered);
-  else pacing.last=0;
+  else pacing.reset();
   pending.reset();
   sampled=false;
+  outlines={};
   haveInfantry=haveDetails=haveModels=false;
   const auto choice=overlay::CurrentScene();
   if (!light.advance(ok && haveWorld && choice==scene &&
-                     scene!=overlay::SceneView::NoShadows && scene!=overlay::SceneView::FullShadows))
+                     scene!=overlay::SceneView::NoShadows && scene!=overlay::SceneView::FullShadows,pacing.busy))
     output.EndShadowFrame();
   if (choice!=scene) {
-    pacing.last=0;
+    pacing.reset();
     scene=choice;
     viewChanged=true;
     std::fprintf(stderr,"[RA3 view] scene=%u at frame=%u\n",unsigned(scene),worldFrames);
@@ -593,15 +622,17 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
     char row[1280];
     const auto n=std::snprintf(row,sizeof(row),
                  "[RA3 layers] frames=%u draws=%u hits=%u missed=%u interval_ms=%llu "
-                 "grid_hits=%u insets=%u inset_miss=%u gamma=%u\n"
+                 "grid_hits=%u insets=%u inset_miss=%u gamma=%u marks=%u highlight_tests=%u outlines=%u sky=%u\n"
                  "[RA3 scene] frames=%u terrain=%u models=%u batches=%u padding=%u repeats=%u masked=%u details=%u bad_grid=%u effects=%u shadow=%u water=%u fallback=%u tracks=%u\n"
                  "[RA3 perf] uploads=%u lights=%u infantry=%u recolor=%u missing_masks=%u "
+                 "video=%u changes=%u held_copies_saved=%u busy=%u mesh_hits=%u "
                  "max_us=%llu ge50=%u ge100=%u light_n=%u light_us=%llu other_n=%u other_us=%llu\n",
                  uiFrames,uiDraws,cacheHits,uiMiss,(unsigned long long)(lastTick ? now-lastTick : 0),
-                 grids.hits,insetDraws,insetMisses,gammaDraws,
+                 grids.hits,insetDraws,insetMisses,gammaDraws,marks,highlightTests,outlined,reflected,
                  worldFrames,terrainDraws,modelDraws,output.Batches(),padding,repeats,masked,details,rejectedGrids,effects,shadowDraws,
                  waterDraws,waterFallbacks,trackDraws,
                  uploads,lightUpdates,infantry,colored,maskMisses,
+                 movies,movieChanges,heldCopies,unsigned(pacing.busy),meshes.hits,
                  (unsigned long long)w.longest,w.over50,w.over100,w.lights,(unsigned long long)w.lightUs,
                  w.others,(unsigned long long)w.otherUs);
     if (n>0 && size_t(n)<sizeof(row)) {

@@ -54,6 +54,16 @@ int main(int argc,char** argv) {
   timing.frame(92000,true);
   assert(timing.elapsed==90000 && timing.seconds[0].flips==2 && timing.seconds[0].changes==1);
   assert(timing.seconds[1].flips==1 && timing.seconds[1].changes==1);
+  {
+    uint8_t src[]={1,2,3,4,0,0,0,0,5,6,7,8};
+    const uint8_t topDown[]={5,6,7,8,1,2,3,4};
+    Plane padded{std::as_bytes(std::span(src)),8,0,false};
+    assert(padded.matches(topDown,4,2));
+    src[6]=42;
+    assert(padded.matches(topDown,4,2));
+    src[11]=42;
+    assert(!padded.matches(topDown,4,2));
+  }
   std::vector<uint8_t> data(5*1024*1024);
   auto read=[&](uint32_t a,size_t n)->std::span<const std::byte>{
     if (a>data.size() || n>data.size()-a) return {};
@@ -122,6 +132,21 @@ int main(int argc,char** argv) {
     MovieHistory history;
     assert(!history.matches(frame) && frame.imageBytes.empty());
     history.remember(frame);
+    if (!tiled) {
+      for (unsigned slot=0;slot<3;++slot) {
+        auto native=regs.GetTextureFetch(slot);
+        native.endianness=xe::Endian::kNone;
+        bind(regs,slot,native);
+      }
+      assert(frame.capture(regs,videoPixel,read,history.last) && frame.repeated && history.matches(frame));
+      data[addresses[2]+3]^=1;
+      assert(frame.capture(regs,videoPixel,read,history.last) && !frame.repeated && !history.matches(frame));
+      data[addresses[2]+3]^=1;
+      assert(frame.capture(regs,videoPixel,read,history.last) && frame.repeated);
+      history.restore(frame);
+      assert(!frame.repeated && frame.yuv.size()==W*H*3/2);
+      history.remember(frame);
+    }
     assert(frame.capture(regs,videoPixel,read) && history.matches(frame));
     frame.yuv.back()^=1;
     assert(!history.matches(frame));
@@ -226,6 +251,19 @@ int main(int argc,char** argv) {
   assert(pace.window.lights==1 && !pace.window.others && pace.window.longest==100000);
   assert(pace.window.over50==1 && pace.window.over100==1);
   std::puts("PASS: presentation gaps across reports, shadow refreshes, thresholds and menu reset.");
+  {
+    world::Pacing adaptive;
+    for (unsigned i=1;i<=31;++i) adaptive.presented(i*44000, false);
+    assert(adaptive.busy);
+    for (unsigned i=0;i<30;++i) adaptive.presented(adaptive.last+36500, false);
+    assert(adaptive.busy);
+    for (unsigned i=0;i<30;++i) adaptive.presented(adaptive.last+33000, false);
+    assert(!adaptive.busy);
+    world::LightHistory reuse;
+    reuse.ground=reuse.valid=reuse.rendered=true;
+    assert(reuse.advance(true,true) && reuse.remaining==3);
+    assert(!reuse.advance(false,true));
+  }
 
   for (unsigned n:{1u,2u,3u,4u,7u,8u,9u,15u,16u,19u,606u,9867u,65535u}) {
     std::vector<std::byte> input(1+n*4);
@@ -426,8 +464,61 @@ int main(int argc,char** argv) {
   assert(ui::clearPadding(blocks)==0);
   std::puts("PASS: invisible menu padding only, movie repeats, chroma and matrix changes, refresh limit.");
   if (argc<2) return 0;
+  {
+    world::MeshCache cache;
+    world::Declaration mesh;
+    mesh.cache=&cache;
+    mesh.buffers=mesh.count=1;
+    mesh.streams[0]={95,4,4,0,0};
+    mesh.attr[0]={0,1,world::Format::k_10_11_11,true,true,{}};
+    auto buffer=vf;
+    buffer.address=addr/4;
+    buffer.size=2048;
+    buffer.endian=xe::Endian::k8in32;
+    auto sample=[&] {
+      std::memcpy(&regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+190],&buffer,sizeof(buffer));
+      assert(mesh.unpackRange(regs,0,127,read,batch.vertices,batch.fetch.emplace()));
+      assert(mesh.cached && mesh.cached->packed.size()==512);
+      return mesh.cached->packed;
+    };
+    const auto first=sample();
+    assert(sample()==first && cache.hits==1);
+    data[addr+2047]^=1;
+    assert(sample()!=first && cache.hits==1);
+    data[addr+2047]^=1;
+    assert(sample()==first && cache.hits==1);
+    buffer.endian=xe::Endian::kNone;
+    sample();
+    mesh.attr[0].format=world::Format::k_11_11_10;
+    sample();
+    assert(cache.hits==1);
+    assert(!mesh.unpackRange(regs,0,127,[&](uint32_t a,size_t n){return read(a,n-1);},batch.vertices,batch.fetch.emplace()));
+    assert(!mesh.cached);
+  }
   regs[XE_GPU_REG_PA_CL_VPORT_ZSCALE]=std::bit_cast<unsigned>(1.f);
   regs[XE_GPU_REG_RB_BLENDCONTROL0]=0x00010001;
+  {
+    auto saved=regs;
+    regs[XE_GPU_REG_RB_DEPTHCONTROL]=0x708767;
+    regs[XE_GPU_REG_RB_STENCILREFMASK]=0x00f0ffa2;
+    const auto mesh=world::camera(regs,world::Pass::Team);
+    assert(mesh && mesh->raster.stencilRef==0xa2 && mesh->raster.stencilWrite==0xf0);
+    world::Outlines selection;
+    selection.mark(mesh->raster);
+    assert(!selection.ready());
+    regs[XE_GPU_REG_RB_DEPTHCONTROL]=0x700261;
+    regs[XE_GPU_REG_RB_STENCILREFMASK]=0x00fff0a0;
+    assert(!selection.color(regs,world::spritePixel));
+    assert(selection.color(regs,0x4966a6bd6adf5292ull) && selection.ready());
+    assert(selection.palette[0xa0]==0xff00ffffu && selection.palette[0xa7]==0xff00ffffu);
+    assert(!selection.palette[0] && !selection.palette[0x20]);
+    selection={};
+    regs[XE_GPU_REG_RB_STENCILREFMASK]=0x00ffff00;
+    assert(selection.color(regs,0x4966a6bd6adf5292ull) && !selection.ready() && !selection.palette[0]);
+    regs[XE_GPU_REG_RB_DEPTHCONTROL]=0x708766;
+    assert(!world::camera(regs,world::Pass::Infantry)->raster.stencilWrite);
+    regs=saved;
+  }
   auto worldState=world::camera(regs);
   assert(worldState && worldState->raster.depthWrite && worldState->raster.depthFunc==3);
   regs[XE_GPU_REG_RB_DEPTHCONTROL]=0x708766;
@@ -470,6 +561,22 @@ int main(int argc,char** argv) {
     assert(env.oceanCube(cube,read,batch,true) && batch.rgba.empty());
     assert(!env.oceanCube(cube,[&](uint32_t a,size_t n){return read(a,n-1);},batch,true));
     cube.tiled=1;
+    cube.endianness=xe::Endian::k8in16;
+    for (unsigned face=0;face<6;++face) for (unsigned y=0;y<128;++y) for (unsigned x=0;x<128;++x) {
+      unsigned offset=face*128*128*8+texture_util::GetTiledOffset2D(x,y,128,3);
+      const uint32_t value=(face<<24)|(y<<8)|x;
+      uint32_t words[]={xe::GpuSwap(value,cube.endianness),xe::GpuSwap(~value,cube.endianness)};
+      std::memcpy(data.data()+addr+offset,words,8);
+    }
+    assert(env.oceanCube(cube,read,batch,true) && batch.rgba.size()==128*128*6*2);
+    for (unsigned i=0;i<128*128*6;++i) {
+      const uint32_t value=((i>>14)<<24)|(((i>>7)&127)<<8)|(i&127);
+      assert(batch.rgba[2*i]==value && batch.rgba[2*i+1]==~value);
+    }
+    assert(env.oceanCube(cube,read,batch,true) && batch.rgba.empty());
+    data[addr+6*128*128*8-1]^=1;
+    assert(env.oceanCube(cube,read,batch,true) && !batch.rgba.empty());
+    cube.size_2d.stack_depth=4;
     assert(!env.oceanCube(cube,read,batch,true));
   }
   for (auto [control,mode]:{std::pair{0x01010101u,Blend::Additive},{0x01060106u,Blend::AlphaAdditive},

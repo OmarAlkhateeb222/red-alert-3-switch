@@ -373,12 +373,50 @@ inline uint32_t normal10(uint32_t v, Format format) {
   return (v&1023u)|((v>>1)&0xffc00u)|((v>>2)&0x3ff00000u);
 }
 
+#if defined(__aarch64__)
+// Stream two cache lines per iteration. The destination may be the GPU
+// upload arena, so never use it as scratch or read it back to shuffle bytes.
+template<xe::Endian order>
+inline unsigned swapBlocks(uint32_t* dst,const std::byte* src,unsigned words) {
+  auto reverse=[](uint8x16_t v) {
+    if constexpr (order==xe::Endian::k8in32) return vrev32q_u8(v);
+    if constexpr (order==xe::Endian::k8in16) return vrev16q_u8(v);
+    return vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(v)));
+  };
+  auto* out=reinterpret_cast<uint8_t*>(dst);
+  auto* in=reinterpret_cast<const uint8_t*>(src);
+  const unsigned blocks=words/32;
+  for (unsigned k=0;k<blocks;++k,in+=128,out+=128) {
+    if (blocks-k>6) __builtin_prefetch(in+768,0,0);
+    for (unsigned j=0;j<128;j+=64) {
+      const auto a=vld1q_u8(in+j),b=vld1q_u8(in+j+16);
+      const auto c=vld1q_u8(in+j+32),d=vld1q_u8(in+j+48);
+      vst1q_u8(out+j,reverse(a));
+      vst1q_u8(out+j+16,reverse(b));
+      vst1q_u8(out+j+32,reverse(c));
+      vst1q_u8(out+j+48,reverse(d));
+    }
+  }
+  unsigned i=blocks*32;
+  for (;words-i>=4;i+=4,in+=16,out+=16) vst1q_u8(out,reverse(vld1q_u8(in)));
+  return i;
+}
+#endif
+
 inline void copyWords(uint32_t* dst,const std::byte* src,unsigned words,xe::Endian endian) {
   if (endian==xe::Endian::kNone) {
     std::memcpy(dst,src,4*words);
     return;
   }
   unsigned i=0;
+#if defined(__aarch64__)
+  switch (endian) {
+    case xe::Endian::k8in32: i=swapBlocks<xe::Endian::k8in32>(dst,src,words); break;
+    case xe::Endian::k8in16: i=swapBlocks<xe::Endian::k8in16>(dst,src,words); break;
+    case xe::Endian::k16in32: i=swapBlocks<xe::Endian::k16in32>(dst,src,words); break;
+    default: break;
+  }
+#else
   if (endian==xe::Endian::k8in32) {
     for (;i+4<=words;i+=4) {
       std::array<uint32_t,4> block;
@@ -387,6 +425,7 @@ inline void copyWords(uint32_t* dst,const std::byte* src,unsigned words,xe::Endi
       std::memcpy(dst+i,block.data(),16);
     }
   }
+#endif
   for (;i<words;++i) {
     uint32_t v;
     std::memcpy(&v,src+4*i,4);
@@ -399,8 +438,15 @@ inline void copyWords(uint32_t* dst,const std::byte* src,unsigned words,xe::Endi
 // Keep large models separate so they can't displace the small ones.
 struct MeshCache {
   struct Layout {
-    unsigned stride=0;
-    xe::Endian endian{};
+    struct Part {
+      unsigned stride=0,words=0;
+      xe::Endian endian{};
+      bool operator==(const Part&) const=default;
+    };
+    // A single slice holds the concatenated streams. Larger declarations
+    // still use the direct path, without growing the GPU allocation.
+    static constexpr unsigned limit=4;
+    std::array<Part,limit> parts{};
     std::array<unsigned,maxAttributes> normals{};
     bool operator==(const Layout&) const=default;
   };
@@ -533,7 +579,8 @@ struct Declaration {
   template<class Read>
   bool grid(const Registers& regs,Read&& read,std::vector<uint32_t>& out,unsigned first) const {
     if (buffers!=2 || count!=7) return false;
-    out.assign(tileWords,0);
+    // Both tables and the final base ID are completely overwritten.
+    out.resize(tileWords);
     for (unsigned i=0;i<2;++i) {
       const unsigned words=i ? cornerWords : cellWords;
       const auto vf=regs.GetVertexFetch(94+i);
@@ -561,60 +608,83 @@ struct Declaration {
     bool stream=direct!=nullptr;
     for (unsigned i=0;stream && i<count;++i)
       if (attr[i].format==Format::k_10_11_11 || attr[i].format==Format::k_11_11_10) stream=false;
+    DirectVertices::Part inputs[maxAttributes];
     unsigned total=0;
+    uint32_t address=0;
     for (unsigned i=0;i<buffers;++i) {
       auto& b=streams[i];
       const auto vf=regs.GetVertexFetch(b.slot);
       const uint64_t skip=uint64_t(first)*b.stride;
       const uint64_t addr=(uint64_t(vf.address)+skip)*4;
       b.start=total;
+      if (!b.stride || b.stride>255 || !b.extent || b.extent>b.stride) return false;
       b.words=last*b.stride+b.extent;
       if (vf.type!=xe::FetchConstantType::kVertex || skip+b.words>vf.size ||
           addr+b.words*4>0x100000000ull || b.start+b.words>2*1024*1024) return false;
       const auto data=read(uint32_t(addr),b.words*4);
       if (data.size()!=b.words*4) return false;
+      if (!i) address=uint32_t(addr);
+      inputs[i]={data.data(),b.words,vf.endian};
       total+=b.words;
-      if (cache && buffers==1 && data.size()>=512 && data.size()<=MeshCache::largeLimit) {
-        MeshCache::Layout layout{b.stride,vf.endian,{}};
-        for (unsigned n=0;n<count;++n) {
-          const auto& a=attr[n];
-          if (a.format==Format::k_10_11_11 || a.format==Format::k_11_11_10)
-            layout.normals[n]=1+2*a.offset+unsigned(a.format==Format::k_11_11_10);
-        }
-        cached=&cache->slot(uint32_t(addr),data.size(),layout);
-        // Addresses can be recycled. Check every byte and the full packing
-        // layout before reusing a decoded stream or its current GPU upload.
-        if (cached->layout==layout && cached->source.size()==data.size() &&
-            ui::equalBytes(cached->source.data(),data.data(),data.size())) {
-          ++cache->hits;
-          if (data.size()>MeshCache::smallLimit) ++cache->largeHits;
-          return true;
-        }
-        ++cache->misses;
-        cached->gpu=0;
-        cached->resident=false;
-        cached->layout=layout;
-        cached->source.assign(data.begin(),data.end());
-        if (cached->packed.capacity()<total) cached->packed=std::vector<uint32_t>(total);
-        else cached->packed.resize(total);
-      } else if (stream) {
-        direct->parts[i]={data.data(),b.words,vf.endian};
-        continue;
-      } else if (vertices.size()<total) vertices.resize(total);
-      auto* dest=cached ? cached->packed.data() : vertices.data()+b.start;
-      copyWords(dest,cached ? cached->source.data() : data.data(),b.words,vf.endian);
+    }
+    const size_t bytes=4*total;
+    if (cache && buffers<=MeshCache::Layout::limit && bytes>=512 && bytes<=MeshCache::largeLimit) {
+      MeshCache::Layout layout;
+      for (unsigned i=0;i<buffers;++i)
+        layout.parts[i]={streams[i].stride,inputs[i].words,inputs[i].endian};
       for (unsigned n=0;n<count;++n) {
         const auto& a=attr[n];
+        if (a.format==Format::k_10_11_11 || a.format==Format::k_11_11_10)
+          layout.normals[n]=1+2*(a.offset*maxAttributes+a.stream)+unsigned(a.format==Format::k_11_11_10);
+      }
+      cached=&cache->slot(address,bytes,layout);
+      // The address only selects a candidate. Any stream can be recycled or
+      // animated independently. Compare all streams before reusing the slice.
+      bool match=cached->source.size()==bytes && cached->layout==layout;
+      for (unsigned i=0;match && i<buffers;++i)
+        match=ui::equalBytes(cached->source.data()+4*streams[i].start,inputs[i].source,4*inputs[i].words);
+      if (match) {
+        ++cache->hits;
+        if (bytes>MeshCache::smallLimit) ++cache->largeHits;
+        return true;
+      }
+      ++cache->misses;
+      cached->gpu=0;
+      cached->resident=false;
+      cached->layout=layout;
+      cached->source.clear();
+      cached->source.reserve(bytes);
+      for (unsigned i=0;i<buffers;++i) {
+        const auto* p=inputs[i].source;
+        cached->source.insert(cached->source.end(),p,p+4*inputs[i].words);
+      }
+      if (cached->packed.capacity()<total) cached->packed=std::vector<uint32_t>(total);
+      else cached->packed.resize(total);
+    } else if (stream) {
+      std::copy_n(inputs,buffers,direct->parts.begin());
+      direct->count=buffers;
+      direct->words=total;
+      return true;
+    } else vertices.resize(total);
+    for (unsigned i=0;i<buffers;++i) {
+      const auto b=streams[i];
+      auto* dest=(cached ? cached->packed.data() : vertices.data())+b.start;
+      copyWords(dest,cached ? cached->source.data()+4*b.start : inputs[i].source,b.words,inputs[i].endian);
+      for (unsigned n=0;n<count;++n) {
+        const auto a=attr[n];
         if (a.stream!=i || (a.format!=Format::k_10_11_11 && a.format!=Format::k_11_11_10)) continue;
         bool done=false;
         for (unsigned k=0;k<n;++k)
           if (attr[k].stream==i && attr[k].offset==a.offset && attr[k].format==a.format) done=true;
-        if (!done) for (unsigned j=a.offset;j<b.words;j+=b.stride) dest[j]=normal10(dest[j],a.format);
+        if (!done) {
+          const auto stride=b.stride;
+          unsigned j=a.offset;
+          for (;j+3*stride<b.words;j+=4*stride) {
+            for (unsigned k=0;k<4;++k) dest[j+k*stride]=normal10(dest[j+k*stride],a.format);
+          }
+          for (;j<b.words;j+=stride) dest[j]=normal10(dest[j],a.format);
+        }
       }
-    }
-    if (!cached) {
-      if (stream) { direct->count=buffers; direct->words=total; }
-      else vertices.resize(total);
     }
     return true;
   }

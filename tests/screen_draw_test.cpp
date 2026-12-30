@@ -854,6 +854,40 @@ int main(int argc,char** argv) {
     assert(mesh.unpackRange(regs,5,31,read,scratch,batch.fetch.emplace()));
     assert(!direct.words && scratch.size()==reference.size());
     std::puts("PASS: direct multistream uploads match packed vertices and preserve normal conversion.");
+    world::MeshCache cache;
+    mesh.cache=&cache;
+    auto sample=[&] {
+      assert(mesh.unpackRange(regs,5,31,read,batch.vertices,batch.fetch.emplace()));
+      assert(mesh.cached && !direct.words);
+      return mesh.cached->packed;
+    };
+    assert(sample()==scratch && cache.hits==0);
+    mesh.cached->gpu=4321;
+    mesh.cached->resident=mesh.cached->occupied=true;
+    mesh.cached->lastReader=41;
+    assert(sample()==scratch && cache.hits==1 && mesh.cached->gpu==4321);
+    // Only the second stream changes. A fenced slice is still protected.
+    const auto lastByte=addr+1024+4*(5*2+32*2)-1;
+    data[lastByte]^=128;
+    assert(sample()!=scratch && cache.hits==1 && !mesh.cached->gpu && !mesh.cached->resident);
+    assert(!mesh.cached->writable(42,true));
+    data[lastByte]^=128;
+    assert(sample()==scratch && cache.hits==1);
+    mesh.attr[1].stream=0;
+    sample();
+    assert(cache.hits==1);
+    mesh.attr[1].stream=1;
+    auto buf=regs.GetVertexFetch(94);
+    buf.endian=xe::Endian::k8in32;
+    std::memcpy(&regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0+188],&buf,sizeof(buf));
+    sample();
+    assert(cache.hits==1);
+    // Do not publish a partial cache hit when a later stream is missing.
+    assert(!mesh.unpackRange(regs,5,31,[&](uint32_t a,size_t n) {
+      return read(a,n-(a>=addr+1024));
+    },scratch,batch.fetch.emplace()));
+    assert(!mesh.cached && !direct.words);
+    std::puts("PASS: multistream mesh reuse, independent edits, layout changes and fenced storage.");
   }
   {
     world::MeshCache cache;

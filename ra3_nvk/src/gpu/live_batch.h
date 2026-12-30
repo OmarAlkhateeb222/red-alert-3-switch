@@ -68,6 +68,8 @@ class LiveBatch {
   std::array<float,64> systemBytes{};
   uint32_t reusedLayouts=0,reusedSystems=0;
   RasterOptions lastRaster{};
+  uint8_t* arena=nullptr;
+  DkGpuAddr arenaGpu=0;
   unsigned used=0,draws=0;
   uint32_t submissions=0;
   bool uiOnly=true;
@@ -95,14 +97,17 @@ class LiveBatch {
   }
   DkBufExtents put(const void* src,uint32_t size) {
     const unsigned offset=used;
-    std::memcpy(static_cast<uint8_t*>(data.getCpuAddr())+offset,src,size);
+    std::memcpy(arena+offset,src,size);
     used+=align(size);
-    return {data.getGpuAddr()+offset,size};
+    return {arenaGpu+offset,size};
   }
   bool begin(unsigned bytes) {
     if (bytes>capacity-reserved) return false;
     if ((used+bytes>capacity || draws>=Table::count) && !split()) return false;
     if (!draws) {
+      // deferFrame swaps both arenas. Resolve their addresses once per list.
+      arena=static_cast<uint8_t*>(data.getCpuAddr());
+      arenaGpu=data.getGpuAddr();
       recorded.clear();
       used=reserved;
       uiOnly=true;
@@ -266,7 +271,7 @@ class LiveBatch {
     const auto camera=put(rows.data(),sizeof(rows));
     dk::ImageDescriptor ids{};
     ids.initialize(dk::ImageView(z).setDsSource(DkDsSource_Stencil));
-    auto* base=static_cast<uint8_t*>(data.getCpuAddr());
+    auto* base=arena;
     const auto imageIndex=draws*Table::images;
     std::memcpy(base+imageIndex*sizeof(ids),&ids,sizeof(ids));
     dk::ImageDescriptor sceneDepth{};
@@ -287,8 +292,8 @@ class LiveBatch {
                                                      DkBlendFactor_Zero,DkBlendFactor_One)});
     cmd.bindVtxAttribState(nullptr);
     cmd.bindVtxBufferState(nullptr);
-    cmd.bindImageDescriptorSet(data.getGpuAddr(),Table::images*Table::count);
-    cmd.bindSamplerDescriptorSet(data.getGpuAddr()+samplerOffset,Table::samplers);
+    cmd.bindImageDescriptorSet(arenaGpu,Table::images*Table::count);
+    cmd.bindSamplerDescriptorSet(arenaGpu+samplerOffset,Table::samplers);
     cmd.bindShaders(DkStageFlag_GraphicsMask,{&vertex.shader,&pixel.shader});
     cmd.bindUniformBuffers(DkStage_Fragment,0,{colors,camera});
     cmd.bindTextures(DkStage_Fragment,0,{dkMakeTextureHandle(imageIndex,9),dkMakeTextureHandle(imageIndex+1,9),
@@ -394,9 +399,9 @@ class LiveBatch {
     if (!begin((mesh && mesh->resident ? 0 : align(vb))+(resident ? 0 : align(ib))+
                4096+768+(pixelBank ? 4096 : 0))) return false;
     if (decl || (dst.depth && !dst.raster.uiLayer)) uiOnly=false;
-    const auto imageSet=data.getGpuAddr(),samplerSet=imageSet+samplerOffset;
+    const auto imageSet=arenaGpu,samplerSet=imageSet+samplerOffset;
     if (tex) {
-      auto* base=static_cast<uint8_t*>(data.getCpuAddr());
+      auto* base=arena;
       auto* images=base+draws*Table::images*sizeof(dk::ImageDescriptor);
       auto store=[&](size_t n,const dk::ImageDescriptor& view) {
         std::memcpy(images+n*sizeof(view),&view,sizeof(view));
@@ -408,8 +413,8 @@ class LiveBatch {
     }
     DkBufExtents vertexBank{};
     if (decl && decl->bank.source) {
-      vertexBank={data.getGpuAddr()+used,4096};
-      decl->bank.upload(static_cast<uint8_t*>(data.getCpuAddr())+used);
+      vertexBank={arenaGpu+used,4096};
+      decl->bank.upload(arena+used);
       used+=4096;
     } else vertexBank=put(src.vertexConstants.data(),4096);
     // A flush in begin() invalidates all offsets, so check the batch here.
@@ -430,8 +435,8 @@ class LiveBatch {
       geometry={address,vb};
       indexRange={address+terrain::UploadCache::vertexBytes,ib};
     } else if (direct) {
-      geometry={data.getGpuAddr()+used,vb};
-      direct->upload(static_cast<uint32_t*>(data.getCpuAddr())+used/4);
+      geometry={arenaGpu+used,vb};
+      direct->upload(reinterpret_cast<uint32_t*>(arena+used));
       used+=align(vb);
     } else if (mesh && mesh->resident) {
       geometry={mesh->gpu,vb};

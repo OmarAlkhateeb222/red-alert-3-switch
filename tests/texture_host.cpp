@@ -341,9 +341,27 @@ int main(int argc, char** argv) {
     glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
     glDrawArrays(GL_TRIANGLES,0,3);
     glReadPixels(0,0,16,16,GL_RGBA,GL_UNSIGNED_BYTE,result);
-    require(!glGetError() && result[0][0]<70 && result[15][0]==255 &&
-            result[7*16+3][0]==255 && result[7*16+3][2]==0,"Fog and selection compositing");
-    std::puts("PASS: yellow selection follows stencil without filling the unit or wrapping.");
+    require(!glGetError() && !result[0][0] && result[15][0]==255 && !result[7*16+3][0] &&
+            result[7*16+12][0]==255 && result[7*16+12][2]==0,"Fog and selection compositing");
+    // Move the view beyond each edge. A visible outermost texel must not
+    // repeat into the margin. Confirm partial visibility stays proportional.
+    visibility.fill(255);
+    visibility[9*16+9]=128;
+    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,16,16,GL_RED,GL_UNSIGNED_BYTE,visibility.data());
+    rows[0]=rows[5]=1;
+    rows[12]=0;
+    bind(1,GL_UNIFORM_BUFFER,rows,sizeof(rows));
+    glBindBufferBase(GL_UNIFORM_BUFFER,1,buffers[1]);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glDrawArrays(GL_TRIANGLES,0,3);
+    glReadPixels(0,0,16,16,GL_RGBA,GL_UNSIGNED_BYTE,result);
+    require(!glGetError(),"Map edge readback");
+    for (int y=0;y<16;++y) for (int x=0;x<16;++x) {
+      const int expected=x<4 || x>=12 || y<4 || y>=12 ? 0 : x==8 && y==7 ? 128 : 255;
+      for (int channel=0;channel<3;++channel)
+        require(std::abs(int(result[16*y+x][channel])-expected)<=1,"Map bounds and shroud opacity");
+    }
+    std::puts("PASS: selection, fog intensity and all four map edges.");
   } else if (std::string(argv[3])=="--ocean124" || std::string(argv[3])=="--ocean33" ||
              std::string(argv[3])=="--tracks") {
     const bool tracks=std::string(argv[3])=="--tracks";

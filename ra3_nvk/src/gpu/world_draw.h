@@ -476,6 +476,8 @@ struct Declaration {
   uint64_t vertexProgram=0;
   MeshCache* cache=nullptr;
   mutable MeshCache::Entry* cached=nullptr;
+  ui::IndexCache::Entry* indices=nullptr;
+  const Declaration* layout=nullptr;
   NativeBank bank{};
   DirectVertices* direct=nullptr;
 

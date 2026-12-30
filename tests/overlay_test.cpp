@@ -28,6 +28,30 @@ void checkShaderAddresses() {
   assert(!table.lookup(0, std::span(changed).first(4)));
   table.clear();
   assert(!table.lookup(0, shader.words));
+  ra3::gpu::ShaderBindings<Program> bindings;
+  bool hit=false;
+  // Change a fetch outside the sampled words. All five inputs deliberately
+  // land in one set, including two separate copies of the same program.
+  for (unsigned i=0;i<4;++i) {
+    changed[5]=i;
+    auto& e=bindings.probe(changed,hit);
+    assert(!hit);
+    e.key=i+10;
+    e.shader=&shader;
+    e.native.assign(16,i);
+  }
+  auto& original=bindings.probe(shader.words,hit);
+  assert(hit && original.key==10 && original.shader==&shader && original.native[5]==0);
+  changed[5]=4;
+  bindings.probe(changed,hit);
+  assert(!hit);
+  assert(&bindings.probe(shader.words,hit)==&original && hit);
+  changed[5]=1;
+  bindings.probe(changed,hit);
+  assert(!hit && bindings.hits==2 && bindings.misses==6);
+  bindings.probe(std::span(changed).first(4),hit);
+  assert(!hit);
+  std::puts("PASS: moving program buffers, patched fetches, length changes and colliding shader bindings.");
   std::puts("PASS: one million changing shader addresses, bytecode reuse and cache reset.");
 }
 

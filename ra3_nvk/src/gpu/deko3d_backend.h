@@ -20,6 +20,9 @@ class DekoIndexedProcessor final : public IndexedDrawProcessor {
   uint32_t insetDraws=0,insetMisses=0,gammaDraws=0;
   terrain::Cache grids;
   world::MeshCache meshes;
+  ui::IndexCache indices;
+  uint32_t indexHits=0,indexMisses=0;
+  uint64_t indexBytes=0;
   screen::IntroTiming intro;
   uint32_t repeats=0,padding=0,movieChanges=0,heldCopies=0;
   uint32_t masked=0,details=0;

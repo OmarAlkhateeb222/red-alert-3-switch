@@ -11,14 +11,16 @@ class IndexedDrawProcessor : public rex::graphics::CommandProcessor {
  protected:
   using CommandProcessor::CommandProcessor;
   IndexedShaders shaders_;
-  struct Binding {
-    std::vector<uint32_t> guest,native;
-    rex::graphics::Shader* shader=nullptr;
-    uint64_t key=0;
-  };
-  std::array<std::array<Binding,32>,2> bindings_{};
+  using BindingBank=ShaderBindings<rex::graphics::Shader>;
+  std::array<BindingBank,2> bindings_{};
   uint64_t vertexKey_=0,pixelKey_=0;
-  std::vector<uint32_t> vertexWords_;
+  // The vertex table is stable until the next vertex load. Pixel loads
+  // use a separate bank, so draws can borrow the already swapped words.
+  const BindingBank::Entry* vertexBinding_=nullptr;
+  const std::vector<uint32_t>& vertexWords() const {
+    static const std::vector<uint32_t> empty;
+    return vertexBinding_ ? vertexBinding_->native : empty;
+  }
   virtual bool CaptureScreen(rex::graphics::xenos::PrimitiveType,uint32_t,bool,bool) { return false; }
   rex::graphics::Shader* LoadShader(rex::graphics::xenos::ShaderType type,uint32_t address,
                                     const uint32_t* guest,uint32_t words) override;

@@ -118,6 +118,8 @@ bool DekoIndexedProcessor::SetupContext() {
   movingCasters=movingFrames=hullDraws=0;
   samplerReuses=0;
   directBytes=0;
+  indexHits=indexMisses=0;
+  indexBytes=0;
   movingDrawn=false;
   fogReady=fogChecked=false;
   mirror=wakes={};
@@ -144,6 +146,7 @@ void DekoIndexedProcessor::ShutdownContext() {
   active_vertex_shader_=nullptr;
   active_pixel_shader_=nullptr;
   shaders_.invalidateAddresses();
+  vertexBinding_=nullptr;
   bindings_={};
   layouts.clear();
   scratch={};
@@ -153,6 +156,7 @@ void DekoIndexedProcessor::ShutdownContext() {
   shroud={};
   grids={};
   meshes={};
+  indices={};
   stream.close();
   output.Close();
 }
@@ -168,6 +172,7 @@ void DekoIndexedProcessor::compositeOutlines() {
 }
 
 const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>& material) {
+  const auto& vertexWords_=vertexWords();
   const auto& regs=*register_file_;
   auto read=[&](uint32_t a,size_t n){return mapPhysicalRead(*memory_,a,n);};
   const IndexedOutput::WorldProgram* program=nullptr;
@@ -208,6 +213,7 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     if (found!=layouts.end() && found->second.words==vertexWords_) {
       program=found->second.program;
       native=found->second.declaration;
+      native.layout=&found->second.declaration;
     } else {
       const auto vs=GenericVertex::parse(vertexWords_);
       if (!vs) return "parse";
@@ -239,7 +245,9 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     const bool borrow=!material->terrain() && !ocean && !reflect && !wake && !traceLayers;
     if (!ui::geometry(regs,native,read,src,material->effect() || ocean,material->translated(),
                       material->strips(),material->beam(),
-                      borrow || material->shadow() ? &native.bank.source : nullptr)) return "mesh";
+                      borrow || material->shadow() ? &native.bank.source : nullptr,
+                      native.cache && !native.tileGrid && output.CacheIndices() ? &indices : nullptr,
+                      &native.indices)) return "mesh";
     if (material->terrain() || (ocean && light.reuse())) light.terrain(src.vertexConstants);
     if (material->shadow()) {
       light.caster(native.bank);
@@ -485,6 +493,7 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
     state->raster.writeMask|=8;
   }
   const bool first=reflect || wake ? !view.ready : !haveUi;
+  const bool reusedIndices=native.indices && native.indices->resident;
   if (!output.DrawLayer(id,*state,src,slot,mask,first,program,material ? &native : nullptr,
                        material ? &*material : nullptr,sky,grid,pixelKey_)) {
     output.Flush();
@@ -492,6 +501,10 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
   }
   if (mask) mask->lastBatch=output.Batches();
   directBytes+=uint64_t(direct.words)*4;
+  if (reusedIndices) {
+    ++indexHits;
+    indexBytes+=native.indices->source.size();
+  } else if (native.indices) ++indexMisses;
   if (sky) sky->lastBatch=output.Batches();
   ++uiDraws;
   if (beforeUploads==uploads) ++cacheHits;
@@ -591,6 +604,7 @@ bool DekoIndexedProcessor::CaptureScreen(rex::graphics::xenos::PrimitiveType pri
                                          uint32_t count,bool indexed,bool explicitMode) {
   if (!opened) return false;
   const auto& regs=*register_file_;
+  const auto& vertexWords_=vertexWords();
   const bool full=screen::candidate(regs,primitive,count,indexed,explicitMode);
   uint64_t vsKey=0;
   if (pixelKey_==world::spritePixel || pixelKey_==screen::bootPixel || pixelKey_==ui::gammaPixel) {
@@ -822,7 +836,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
   if ((++swaps%60)==0 || swaps==1) {
     const uint64_t now=duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
     const auto& w=pacing.window;
-    char row[1536];
+    char row[1792];
     const auto n=std::snprintf(row,sizeof(row),
                  "[RA3 layers] frames=%u draws=%u hits=%u missed=%u interval_ms=%llu "
                  "grid_hits=%u insets=%u inset_miss=%u gamma=%u marks=%u highlight_tests=%u outlines=%u sky=%u\n"
@@ -835,6 +849,8 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  "moving_casters=%u moving_frames=%u hull_draws=%u "
                  "splits=%u kept_images=%u reused_states=%u "
                  "sampler_reuses=%u image_reuses=%u direct_kib=%llu "
+                 "index_hits=%u index_misses=%u index_bypass=%u index_kib=%llu layout_hits=%u system_hits=%u "
+                 "shader_hits=%u shader_misses=%u "
                  "fog=%u mirror=%u wakes=%u water_mirror=%u water_wakes=%u underwater=%u "
                  "max_us=%llu ge50=%u ge100=%u light_n=%u light_us=%llu other_n=%u other_us=%llu\n",
                  uiFrames,uiDraws,cacheHits,uiMiss,(unsigned long long)(lastTick ? now-lastTick : 0),
@@ -849,6 +865,9 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
                  movingCasters,movingFrames,hullDraws,
                  output.Splits(),output.KeptImages(),output.ReusedStates(),
                  samplerReuses,output.ReusedImages(),(unsigned long long)(directBytes/1024),
+                 indexHits,indexMisses,indices.bypasses,(unsigned long long)(indexBytes/1024),
+                 output.ReusedLayouts(),output.ReusedSystems(),
+                 bindings_[0].hits+bindings_[1].hits,bindings_[0].misses+bindings_[1].misses,
                  fogFrames,mirrorDraws,wakeDraws,waterMirrors,waterWakes,underwater,
                  (unsigned long long)w.longest,w.over50,w.over100,w.lights,(unsigned long long)w.lightUs,
                  w.others,(unsigned long long)w.otherUs);

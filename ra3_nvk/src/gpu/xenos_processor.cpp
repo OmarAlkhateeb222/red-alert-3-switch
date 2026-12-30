@@ -9,37 +9,30 @@ rex::graphics::Shader* IndexedDrawProcessor::LoadShader(rex::graphics::xenos::Sh
   using Stage=rex::graphics::xenos::ShaderType;
   auto& key=type==Stage::kVertex ? vertexKey_ : pixelKey_;
   key=0;
-  Binding* binding=nullptr;
+  if (type==Stage::kVertex) vertexBinding_=nullptr;
+  BindingBank::Entry* binding=nullptr;
   if (guest && words && words<=4096) {
     if (type==Stage::kVertex || type==Stage::kPixel) {
-      // The guest frequently rebinds the same program. Address and length
-      // select a candidate only. Compare every byte, including fetch patches.
-      auto& bank=bindings_[type==Stage::kPixel];
-      binding=&bank[(((address>>2)^words)*2654435761u)>>27];
-      if (binding->guest.size()==words && !std::memcmp(binding->guest.data(),guest,4*words)) {
+      bool hit=false;
+      binding=&bindings_[type==Stage::kPixel].probe({guest,words},hit);
+      if (type==Stage::kVertex) vertexBinding_=binding;
+      if (hit) {
         key=binding->key;
-        if (type==Stage::kVertex) vertexWords_=binding->native;
         return binding->shader;
       }
+      guest=binding->guest.data();
     }
     ShaderId hash;
     for (auto b:std::as_bytes(std::span(guest,words))) hash.byte(std::to_integer<uint8_t>(b));
     key=hash.value;
   }
   auto* shader=shaders_.load(type,address,guest,words);
-  if (type==Stage::kVertex) {
-    vertexWords_.clear();
-    if (guest && words && words<=4096) {
-      vertexWords_.resize(words);
-      std::memcpy(vertexWords_.data(),guest,words*4);
-      if constexpr (std::endian::native==std::endian::little)
-        for (auto& word:vertexWords_) word=std::byteswap(word);
-    }
-  }
   if (binding) {
-    binding->guest.resize(words);
-    std::memcpy(binding->guest.data(),guest,words*4);
-    if (type==Stage::kVertex) binding->native=vertexWords_;
+    if (type==Stage::kVertex) {
+      binding->native=binding->guest;
+      if constexpr (std::endian::native==std::endian::little)
+        for (auto& word:binding->native) word=std::byteswap(word);
+    }
     binding->key=key;
     binding->shader=shader;
   }

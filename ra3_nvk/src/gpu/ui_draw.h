@@ -59,13 +59,78 @@ inline std::pair<unsigned,unsigned> indices16(const std::byte* src,std::span<uin
   return {first,last};
 }
 
+inline bool equalBytes(const std::byte* a,const std::byte* b,size_t size);
+
+// Identical DMA lists often serve the light, reflection and main passes.
+// Each slot owns a fixed GPU slice. Keep the source in CPU memory so a hit
+// never reads back from the GPU. The current base vertex is applied afterwards.
+struct IndexCache {
+  static constexpr unsigned limit=16384, ways=4, sets=32, storageBytes=limit*ways*sets;
+  struct Entry {
+    std::vector<std::byte> source;
+    uint64_t used=0;
+    uint32_t address=0,offset=0,reader=0;
+    unsigned lo=0,hi=0;
+    bool swap=false,resident=false,occupied=false;
+    bool writable(uint32_t batch,bool pending) const {
+      return !occupied || (reader!=batch && (!pending || reader+1!=batch));
+    }
+  };
+  std::array<std::array<Entry,ways>,sets> slots{};
+  uint64_t clock=0;
+  uint32_t bypasses=0;
+  Entry* decode(uint32_t address,std::span<const std::byte> src,bool swap,
+                std::vector<uint16_t>& dst) {
+    if (src.size()<256 || src.size()>limit || src.size()%2) return nullptr;
+    ++clock;
+    const unsigned set=(((address>>1)^uint32_t(src.size()))*2654435761u)>>27;
+    auto& bucket=slots[set];
+    auto* slot=&bucket.front();
+    for (auto& e:bucket) {
+      if (e.address==address && e.source.size()==src.size() && e.swap==swap) {
+        if (e.resident && equalBytes(src.data(),e.source.data(),src.size())) {
+          e.used=clock;
+          dst.clear();
+          return &e;
+        }
+        // Prefer the same slot for a modified list once it is cold.
+        slot=&e;
+        break;
+      }
+      if (e.used<slot->used) slot=&e;
+    }
+    // A sweep of unique models can cycle through every way without a
+    // single hit. Protect recently used slices for about two busy frames.
+    // A bypass still decodes the current bytes into the transient arena.
+    if (slot->occupied && clock-slot->used<=1024) {
+      ++bypasses;
+      return nullptr;
+    }
+    // Evict only the CPU view here. An older command list may still use
+    // the slice, in which case submit() uses its normal transient arena.
+    slot->resident=false;
+    slot->used=clock;
+    slot->address=address;
+    slot->offset=(set*ways+(slot-bucket.data()))*limit;
+    slot->swap=swap;
+    slot->source.assign(src.begin(),src.end());
+    dst.resize(src.size()/2);
+    auto range=swap ? indices16<true>(slot->source.data(),dst) : indices16<false>(slot->source.data(),dst);
+    slot->lo=range.first;
+    slot->hi=range.second;
+    return slot;
+  }
+};
+
 // Include the base vertex before compacting the active interval. Xbox offsets
 // wrap at 24 bits, so a negative base may cancel an unsigned DMA index.
 template<class Declaration,class Read>
 bool geometry(const Registers& regs,const Declaration& decl,Read&& read,IndexedUpload& out,
               bool allowQuads=false,bool copyPixelBank=true,bool allowStrips=false,bool allowLines=false,
-              const uint32_t** directBank=nullptr) {
+              const uint32_t** directBank=nullptr,IndexCache* cache=nullptr,
+              IndexCache::Entry** indexSlot=nullptr) {
   using namespace rex::graphics;
+  if (indexSlot) *indexSlot=nullptr;
   const auto draw=regs.Get<reg::VGT_DRAW_INITIATOR>();
   const unsigned count=draw.num_indices;
   if (!candidate(regs,draw.prim_type,count,draw.source_select==xe::SourceSelect::kDMA,false,allowQuads,allowStrips,allowLines)) return false;
@@ -94,11 +159,11 @@ bool geometry(const Registers& regs,const Declaration& decl,Read&& read,IndexedU
     return (value+base)&0xffffffu;
   };
   const bool quads=draw.prim_type==xe::PrimitiveType::kQuadList;
-  if (!quads) out.indices.resize(count);
   unsigned first=0xffffffu,last=0;
   if ((draw.prim_type==xe::PrimitiveType::kTriangleStrip || draw.prim_type==xe::PrimitiveType::kLineStrip) && !ib.empty() &&
       regs.Get<reg::PA_SU_SC_MODE_CNTL>().multi_prim_ib_ena) {
     // Identify the reset before rebasing, and exclude it from the fetch span.
+    out.indices.resize(count);
     const auto reset=regs.Get<reg::VGT_MULTI_PRIM_IB_RESET_INDX>().reset_indx;
     const unsigned marker=(base+(step==2 ? uint16_t(reset) : reset))&0xffffffu;
     for (unsigned i=0;i<count;++i) {
@@ -112,14 +177,20 @@ bool geometry(const Registers& regs,const Declaration& decl,Read&& read,IndexedU
       out.indices[i]=v==marker ? 0xffffu : uint16_t(v-first);
     }
   } else if (!quads && !ib.empty() && step==2) {
-    const auto [lo,hi]=dma.swap_mode==xe::Endian::k8in16 ?
-        indices16<true>(ib.data(),out.indices) : indices16<false>(ib.data(),out.indices);
+    const bool swap=dma.swap_mode==xe::Endian::k8in16;
+    IndexCache::Entry* entry=nullptr;
+    if (cache && indexSlot)
+      *indexSlot=entry=cache->decode(regs[XE_GPU_REG_VGT_DMA_BASE]&~1u,ib,swap,out.indices);
+    if (!entry) out.indices.resize(count);
+    const auto [lo,hi]=entry ? std::pair{entry->lo,entry->hi} :
+        swap ? indices16<true>(ib.data(),out.indices) : indices16<false>(ib.data(),out.indices);
     first=(base+lo)&0xffffffu;
     last=(base+hi)&0xffffffu;
     // A partial wrap spans more than 65535 vertices. A full wrap, such
     // as a negative base cancelling every index, preserves the deltas.
     if (last<first) return false;
   } else {
+    if (!quads) out.indices.resize(count);
     for (unsigned i=0;i<count;++i) {
       const auto v=index(i);
       if (!quads) out.indices[i]=uint16_t(v);

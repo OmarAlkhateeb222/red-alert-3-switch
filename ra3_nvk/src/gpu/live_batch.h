@@ -31,6 +31,8 @@ class LiveBatch {
   dk::UniqueMemBlock commands,data;
   dk::UniqueMemBlock meshStorage;
   bool triedMeshStorage=false;
+  dk::UniqueMemBlock indexStorage;
+  bool triedIndexStorage=false;
   uint64_t savedVertexBytes=0;
   dk::UniqueCmdBuf cmd;
   dk::UniqueMemBlock spareCommands,spareData;
@@ -58,6 +60,10 @@ class LiveBatch {
     }
   } recorded,submitted;
   const Program *lastVS=nullptr,*lastPS=nullptr;
+  const world::Declaration* lastLayout=nullptr;
+  DkBufExtents lastFetch{},lastSystem{};
+  std::array<float,64> systemBytes{};
+  uint32_t reusedLayouts=0,reusedSystems=0;
   RasterOptions lastRaster{};
   unsigned used=0,draws=0;
   uint32_t submissions=0;
@@ -103,7 +109,7 @@ class LiveBatch {
     }
     return true;
   }
-  static bool vertexLayout(const world::Declaration& decl,DkGpuAddr base,NativeVertices& out) {
+  static bool vertexLayout(const world::Declaration& decl,DkGpuAddr base,NativeVertices& out,bool reuse) {
     using F=world::Format;
     out.count=decl.count;
     out.streams=decl.buffers;
@@ -112,6 +118,7 @@ class LiveBatch {
       out.buffers[i]={4*b.stride,0};
       out.ranges[i]={base+4*b.start,4*b.words};
     }
+    if (reuse) return true;
     for (unsigned i=0;i<decl.count;++i) {
       auto& a=decl.attr[i];
       auto& v=out.attributes[i];
@@ -158,6 +165,9 @@ class LiveBatch {
   uint32_t keptCount() const { return heldImages; }
   uint32_t reuseCount() const { return reusedStates; }
   uint32_t imageReuses() const { return reusedImages; }
+  uint32_t layoutReuses() const { return reusedLayouts; }
+  uint32_t systemReuses() const { return reusedSystems; }
+  bool cacheIndices() const { return !triedIndexStorage || bool(indexStorage); }
   bool retire() {
     if (!pending) return true;
     if (queue.isInErrorState() || frameDone.wait()!=DkResult_Success) return false;
@@ -369,12 +379,16 @@ class LiveBatch {
     if (direct && (mesh || !grid.empty())) return false;
     const auto vertices=grid.empty() ? std::span<const uint32_t>(mesh ? mesh->packed : src.vertices) : grid;
     const size_t words=direct ? direct->words : vertices.size();
-    if (!src.fetch || !words || src.indices.empty() ||
-        words>2*1024*1024 || src.indices.size()>65535 ||
+    auto* list=decl ? decl->indices : nullptr;
+    const bool resident=list && list->resident;
+    const size_t count=resident ? list->source.size()/2 : src.indices.size();
+    if (!src.fetch || !words || !count ||
+        words>2*1024*1024 || count>65535 ||
         !dst.vertex.shader.isValid() || !dst.pixel.shader.isValid() ||
         (!tex && second) || (tex && !tex->storage)) return false;
-    const unsigned vb=words*4, ib=src.indices.size()*2;
-    if (!begin((mesh && mesh->resident ? 0 : align(vb))+align(ib)+4096+768+(pixelBank ? 4096 : 0))) return false;
+    const unsigned vb=words*4, ib=count*2;
+    if (!begin((mesh && mesh->resident ? 0 : align(vb))+(resident ? 0 : align(ib))+
+               4096+768+(pixelBank ? 4096 : 0))) return false;
     if (decl || (dst.depth && !dst.raster.uiLayer)) uiOnly=false;
     const auto imageSet=data.getGpuAddr(),samplerSet=imageSet+samplerOffset;
     if (tex) {
@@ -422,27 +436,55 @@ class LiveBatch {
       geometry=put(vertices.data(),vb);
       if (mesh) { mesh->gpu=geometry.addr; mesh->batch=submissions; }
     }
-    TranslatedDraw draw{
-      geometry,put(src.indices.data(),ib),
-      {pixelBank ? put(src.pixelConstants.data(),4096) : vertexBank,put(dst.system.data(),256)},
-      imageSet,samplerSet,
-      dst.width,dst.height,vertexBank,put(src.fetch->data(),512),dst.raster,second!=nullptr,
-      extra.empty() ? 0u : unsigned(2+extra.size())};
-    NativeVertices native{};
-    const bool packed=decl && !decl->tileGrid;
-    if (packed && !vertexLayout(*decl,draw.vertices.addr,native)) return false;
-    const auto primary=decl ? samplerIndex(tex) : 0u;
+    DkBufExtents indexRange{};
+    if (list && !triedIndexStorage) {
+      triedIndexStorage=true;
+      indexStorage=dk::MemBlockMaker(device,ui::IndexCache::storageBytes).create();
+    }
+    if (list && indexStorage && (resident || list->writable(submissions,pending))) {
+      if (!resident) {
+        std::memcpy(static_cast<uint8_t*>(indexStorage.getCpuAddr())+list->offset,src.indices.data(),ib);
+        list->occupied=list->resident=true;
+      }
+      list->reader=submissions;
+      indexRange={indexStorage.getGpuAddr()+list->offset,ib};
+    } else {
+      if (resident) return false;
+      indexRange=put(src.indices.data(),ib);
+    }
+    // begin() may have started a new list. Only share bindings within a
+    // continuous run on the same render target, programs and fixed state.
     const bool sameTarget=color==&dst.target && depth==dst.depth;
     const bool sameState=sameTarget && clear==TranslatedDraw::Clear::None &&
                          lastVS==&dst.vertex && lastPS==&dst.pixel && lastRaster==dst.raster;
+    const bool packed=decl && !decl->tileGrid;
+    const auto* layout=packed ? decl->layout : nullptr;
+    const bool sameLayout=sameState && layout && layout==lastLayout;
+    const bool sameSystem=sameState && !std::memcmp(systemBytes.data(),dst.system.data(),256);
+    NativeVertices native{};
+    if (packed && !vertexLayout(*decl,geometry.addr,native,sameLayout)) return false;
+    TranslatedDraw draw{
+      geometry,indexRange,
+      {pixelBank ? put(src.pixelConstants.data(),4096) : vertexBank,
+       sameSystem ? lastSystem : put(dst.system.data(),256)},
+      imageSet,samplerSet,
+      dst.width,dst.height,vertexBank,sameLayout ? lastFetch : put(src.fetch->data(),512),
+      dst.raster,second!=nullptr,extra.empty() ? 0u : unsigned(2+extra.size())};
+    const auto primary=decl ? samplerIndex(tex) : 0u;
     const Table table{draws,sameTarget,tex!=nullptr,clear,
-                      {primary,aux1 ? samplerIndex(aux1) : primary,samplerIndex(aux2)},sameState};
+                      {primary,aux1 ? samplerIndex(aux1) : primary,samplerIndex(aux2)},sameState,sameLayout,sameSystem};
     if (!draw.submit(cmd,dst.vertex,dst.pixel,dst.target,dst.depth,packed ? &native : nullptr,&table)) {
       color=depth=nullptr;
       return false;
     }
     if (sameState) ++reusedStates;
     else { lastVS=&dst.vertex; lastPS=&dst.pixel; lastRaster=dst.raster; }
+    if (sameLayout) ++reusedLayouts;
+    if (sameSystem) ++reusedSystems;
+    else std::memcpy(systemBytes.data(),dst.system.data(),256);
+    lastLayout=layout;
+    lastSystem=draw.uniforms[1];
+    lastFetch=draw.fetch;
     color=&dst.target;
     depth=dst.depth;
     ++draws;

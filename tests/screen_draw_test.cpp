@@ -367,6 +367,68 @@ int main(int argc,char** argv) {
     }
   }
   std::puts("PASS: unaligned mesh blocks and tails match scalar decoding through 65535 indices.");
+  {
+    ui::IndexCache lists;
+    std::vector<std::byte> source(ui::IndexCache::limit+2);
+    std::vector<uint16_t> result;
+    for (unsigned i=0;i<source.size();++i) source[i]=std::byte((i*31+i/11)%251);
+    assert(!lists.decode(0,source,false,result));
+    assert(!lists.decode(0,std::span(source).first(254),false,result));
+    assert(!lists.decode(0,std::span(source).first(257),false,result));
+    for (unsigned bytes:{256u,258u,1536u,ui::IndexCache::limit}) {
+      auto view=std::span(source).subspan(1,bytes);
+      for (bool swap:{true,false}) {
+        auto* e=lists.decode(0x10002,view,swap,result);
+        assert(e && !e->resident && e->writable(41,true));
+        assert(e->offset+bytes<=ui::IndexCache::storageBytes && result.size()==bytes/2);
+        for (size_t i=0;i<result.size();++i) {
+          uint16_t id;
+          std::memcpy(&id,view.data()+2*i,2);
+          assert(result[i]+e->lo==(swap ? std::byteswap(id) : id));
+        }
+        e->resident=e->occupied=true;
+        e->reader=41;
+        assert(lists.decode(0x10002,view,swap,result)==e && result.empty());
+        view.back()^=std::byte{1};
+        assert(!lists.decode(0x10002,view,swap,result) && e->resident);
+        lists.clock+=1024;
+        assert(lists.decode(0x10002,view,swap,result)==e && !e->resident);
+        assert(!result.empty() && !e->writable(41,false) && !e->writable(42,true));
+        assert(e->writable(42,false) && e->writable(43,true));
+        // A fallback arena upload cannot make the older GPU slice valid.
+        assert(!lists.decode(0x10002,view,swap,result) && !result.empty());
+        view.back()^=std::byte{1};
+      }
+    }
+    std::puts("PASS: index snapshots, byte order, exact tails, arena fallback and pending readers.");
+  }
+  {
+    // Four different addresses that map to one bucket must retain their
+    // original GPU contents when another list competes for a recently used slot.
+    ui::IndexCache lists;
+    std::vector<uint16_t> decoded;
+    std::array<std::byte,384> bytes{};
+    std::array<uint32_t,5> addresses{};
+    unsigned found=0;
+    for (uint32_t a=2;found<addresses.size();a+=2)
+      if (((((a>>1)^uint32_t(bytes.size()))*2654435761u)>>27)==0) addresses[found++]=a;
+    for (unsigned i=0;i<4;++i) {
+      bytes[0]=std::byte(i);
+      auto* entry=lists.decode(addresses[i],bytes,false,decoded);
+      assert(entry && !entry->resident && entry->offset==i*lists.limit);
+      entry->occupied=entry->resident=true;
+    }
+    assert(!lists.decode(addresses.back(),bytes,false,decoded));
+    for (unsigned i=0;i<4;++i) {
+      bytes[0]=std::byte(i);
+      auto* entry=lists.decode(addresses[i],bytes,false,decoded);
+      assert(entry && entry->resident && decoded.empty());
+    }
+    lists.clock+=1024;
+    auto* replacement=lists.decode(addresses.back(),bytes,false,decoded);
+    assert(replacement && !replacement->offset && !replacement->resident && !decoded.empty());
+    std::puts("PASS: busy index lists survive collisions and old slots can be reused.");
+  }
   const auto m=frame.matrix.normalized();
   for (unsigned channel=0;channel<3;++channel) {
     auto* row=&m[channel*4];
@@ -597,17 +659,42 @@ int main(int argc,char** argv) {
     packed.count=packed.buffers=1;
     packed.streams[0]={3,6,3,0,0};
     packed.attr[0].format=V::k_32_32_32_FLOAT;
+    ui::IndexCache lists;
+    auto indexed=[&] {
+      return ui::geometry(regs,packed,read,batch,true,false,true,false,nullptr,&lists,&packed.indices);
+    };
+    for (unsigned i=0;i<32;++i) std::memcpy(data.data()+addr+512+i*sizeof(indices),indices,sizeof(indices));
+    regs[XE_GPU_REG_VGT_DMA_SIZE]=192;
+    regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(192u<<16)|4u;
+    assert(indexed() && packed.indices && !packed.indices->resident && batch.indices.size()==192);
+    assert(packed.indices->lo==5 && packed.indices->hi==8);
+    auto vertices=batch.vertices;
+    packed.indices->occupied=packed.indices->resident=true;
+    assert(indexed() && batch.indices.empty() && batch.vertices==vertices);
+    data[addr+512]^=1;
+    assert(indexed() && !packed.indices && batch.indices.size()==192 && lists.bypasses==1);
+    assert(batch.indices[0]==0 && batch.indices[1]==2);
+    data[addr+512]^=1;
+    assert(indexed() && packed.indices && packed.indices->resident && batch.indices.empty());
+    regs[XE_GPU_REG_VGT_INDX_OFFSET]=0xfffffd;
+    assert(indexed() && batch.indices.empty() && batch.vertices!=vertices);
+    regs[XE_GPU_REG_VGT_INDX_OFFSET]=0xfffffa;
+    assert(!indexed());
+    regs[XE_GPU_REG_VGT_INDX_OFFSET]=0xfffffe;
+    regs[XE_GPU_REG_VGT_DMA_SIZE]=191;
+    assert(!indexed() && !packed.indices);
     const uint16_t strip[]={5,6,7,0xfffe,6,7,8};
     std::memcpy(data.data()+addr+512,strip,sizeof(strip));
     regs[XE_GPU_REG_VGT_DMA_SIZE]=7;
     regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(7u<<16)|unsigned(P::kTriangleStrip);
     regs[XE_GPU_REG_PA_SU_SC_MODE_CNTL]=1u<<21;
     regs[XE_GPU_REG_VGT_MULTI_PRIM_IB_RESET_INDX]=0xfffe;
-    assert(ui::geometry(regs,packed,read,batch,true,false,true));
+    assert(indexed() && !packed.indices);
     assert(batch.indices==std::vector<uint16_t>({0,1,2,0xffff,1,2,3}) && batch.vertices.size()==21);
     assert(world::camera(regs,world::Pass::Tracks)->raster.restart);
     regs[XE_GPU_REG_PA_SU_SC_MODE_CNTL]=0;
     assert(!ui::geometry(regs,packed,read,batch,true,false,true));
+    std::puts("PASS: resident index range, signed base changes, partial wrap, short DMA and restart bypass.");
     regs[XE_GPU_REG_VGT_DMA_SIZE]=6;
     regs[XE_GPU_REG_VGT_DRAW_INITIATOR]=(6u<<16)|4u;
     std::memcpy(data.data()+addr+512,indices,sizeof(indices));

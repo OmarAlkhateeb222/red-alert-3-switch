@@ -331,6 +331,9 @@ uint32_t IndexedOutput::Splits() const { return ctx ? ctx->batch.splitCount() : 
 uint32_t IndexedOutput::KeptImages() const { return ctx ? ctx->batch.keptCount() : 0; }
 uint32_t IndexedOutput::ReusedStates() const { return ctx ? ctx->batch.reuseCount() : 0; }
 uint32_t IndexedOutput::ReusedImages() const { return ctx ? ctx->batch.imageReuses() : 0; }
+uint32_t IndexedOutput::ReusedLayouts() const { return ctx ? ctx->batch.layoutReuses() : 0; }
+uint32_t IndexedOutput::ReusedSystems() const { return ctx ? ctx->batch.systemReuses() : 0; }
+bool IndexedOutput::CacheIndices() const { return ctx && ctx->batch.cacheIndices(); }
 bool IndexedOutput::RetireTexture(LiveTexture& texture) {
   return Healthy() && ctx->batch.retireTexture(texture);
 }

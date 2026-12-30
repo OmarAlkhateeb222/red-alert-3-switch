@@ -1,16 +1,16 @@
 # Command & Conquer: Red Alert 3 on Nintendo Switch
 
-**Community port · Soviet missions 1–3 completed · Mission 4 started · Xbox 360 EN/ES · 720p**
+**Playable on Nintendo Switch · Xbox 360 EN/ES · 720p**
 
-[Install](#installation) · [Build on Windows](BUILD.md) · [Known issues](#known-issues) · [Contribute](CONTRIBUTING.md) · [Credits](THIRD_PARTY.md)
+[Install](#installation) · [Performance](#switch-performance) · [Build on Windows](BUILD.md) · [Known issues](#known-issues) · [Contribute](CONTRIBUTING.md) · [Credits](THIRD_PARTY.md)
 
 I finally got Red Alert 3 running on my Switch! I used GPT-6.3 Astra with extra-high reasoning to help build and debug this fork. It cost me a lot, lol. Watching the tanks roll across the tutorial map made it worth it.
 
-**I finished Vladivostok and started Soviet mission 4 on Switch.** In handheld mode, [0.26.8](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/d7723d5fb5951353ebdeaca7c0fcec7cb85e53ca0d0b983a389a05d6ea142cb6) averaged **26.93 FPS** over 11 minutes and 28 seconds of measured gameplay. The first minute of the resumed battle was the toughest at **19.23 FPS**. The beginning of mission 4 averaged **27.92 FPS**. I haven't finished testing the rest of the campaign.
+The campaign is playable on Switch, with the original Xbox 360 mission progression. In my [0.26.8 handheld test](#switch-performance), the game averaged **26.93 FPS** at 720p, with dips during heavy combat.
 
-The tutorials are playable, the commander video appears beside the minimap, and the cages around Natasha and the War Bears are visible. The cutscene after mission 2 played in sync in my 0.26.2 test.
+The main branch builds **0.26.9**. Repeated models can now reuse triangle indices on the GPU after an exact comparison with the Xbox data. The renderer also reuses identical shader code and skips redundant vertex and uniform bindings. Resolution, shadow sizes and effects are unchanged. **Switch FPS for 0.26.9 is pending.**
 
-The main branch builds **0.26.8**. The renderer can reuse a texture when only its filtering or wrapping changes. It also recycles image memory after the GPU finishes with it, converts common Xbox texture layouts in larger blocks and copies eligible vertex data directly into the upload buffer. Resolution stays at 1280×720. Moving units and scenery each have a 1024×1024 shadow map.
+In 0.26.8 the renderer started reusing textures when only filtering or wrapping changed. It also recycles image memory after the GPU finishes with it, converts common Xbox texture layouts in larger blocks and copies eligible vertex data directly into the upload buffer. Resolution stays at 1280×720. Moving units and scenery each have a 1024×1024 shadow map.
 
 On [0.26.7](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/8205b0ebd8e96bca23d7447ef8b4f889afcf5d58a249f22b7fa672da6ca930be), moving shadows increased from 512×512 to 1024×1024 and still updated every frame with moving casters. The renderer could start a large shadow pass while the CPU prepared the main scene.
 
@@ -22,7 +22,9 @@ On [0.26.4](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/0974c08e
 
 On [0.26.3](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/c672613f72cec34a3aac25a6c83d39111af39af0fa139d9062408455bca1515f) the shoreline looked right, but I couldn't see local reflections or ship wakes. Some explosions had black squares. Fog of war hid units without darkening the ground.
 
-**Switch performance at 1280×720**
+## Switch performance
+
+I measured [0.26.8](https://github.com/OmarAlkhateeb222/red-alert-3-switch/tree/d7723d5fb5951353ebdeaca7c0fcec7cb85e53ca0d0b983a389a05d6ea142cb6) in handheld mode at 1280×720 over 11 minutes and 28 seconds of gameplay. The first minute of the resumed battle averaged 19.23 FPS. The next mission opened at 27.92 FPS.
 
 | Scene | Average FPS | Sample |
 | --- | ---: | ---: |
@@ -109,6 +111,12 @@ Use the **packaged** `game/default.xex` from the local build. Replacing it with 
 | Compare combat performance | Open the overlay, press **R** twice from the first tab, then choose **Scene layers → No shadows**. Return to the default after testing. |
 | Fix a launch failure | Use full-memory mode, check the folder layout above and confirm that the private build finished successfully. |
 | Report a problem | Save relevant log excerpts from `/switch/ra3-first-boot/logs/rex/` before restarting. Follow the [reporting guide](CONTRIBUTING.md#reporting-a-bug). |
+
+## Testing notes
+
+I finished the first three Soviet missions and started mission 4 on Switch. These are my personal playtest results. Later missions are available as you progress through the campaign. I haven't verified every mission yet.
+
+The tutorials are playable, the commander video appears beside the minimap, and the cages around Natasha and the War Bears are visible. The cutscene after mission 2 played in sync in my 0.26.2 test.
 
 ## Known issues
 

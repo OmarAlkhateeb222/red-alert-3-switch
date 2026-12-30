@@ -23,7 +23,7 @@ struct TranslatedDraw {
     bool sameTarget,textured;
     Clear clear;
     std::array<unsigned,3> sampler{};
-    bool sameState=false;
+    bool sameState=false,sameLayout=false,sameSystem=false;
   };
   DkBufExtents vertices, indices;
   std::array<DkBufExtents,2> uniforms; // c[256], Sys
@@ -126,9 +126,14 @@ struct TranslatedDraw {
       }
       cmd.bindShaders(DkStageFlag_GraphicsMask, {&vs.shader,&ps.shader});
     }
-    cmd.bindUniformBuffers(DkStage_Vertex,0,{vertexConstants,uniforms[1]});
-    if (fetch.size) cmd.bindUniformBuffers(DkStage_Vertex,2,{fetch});
-    cmd.bindUniformBuffers(DkStage_Fragment,0,uniforms);
+    if (table && table->sameSystem) {
+      cmd.bindUniformBuffers(DkStage_Vertex,0,{vertexConstants});
+      cmd.bindUniformBuffers(DkStage_Fragment,0,{uniforms[0]});
+    } else {
+      cmd.bindUniformBuffers(DkStage_Vertex,0,{vertexConstants,uniforms[1]});
+      cmd.bindUniformBuffers(DkStage_Fragment,0,uniforms);
+    }
+    if (fetch.size && !(table && table->sameLayout)) cmd.bindUniformBuffers(DkStage_Vertex,2,{fetch});
     if (table && table->textured) {
       const auto i=table->slot;
       const auto handle=[&](unsigned n){
@@ -152,8 +157,10 @@ struct TranslatedDraw {
       attrs[i].type = DkVtxAttribType_Float;
     }
     if (native) {
-      cmd.bindVtxAttribState({native->count,native->attributes.data()});
-      cmd.bindVtxBufferState({native->streams,native->buffers.data()});
+      if (!(table && table->sameLayout)) {
+        cmd.bindVtxAttribState({native->count,native->attributes.data()});
+        cmd.bindVtxBufferState({native->streams,native->buffers.data()});
+      }
       for (unsigned i=0;i<native->streams;++i)
         cmd.bindVtxBuffer(i,native->ranges[i].addr,native->ranges[i].size);
     } else {

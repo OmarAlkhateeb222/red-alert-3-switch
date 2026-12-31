@@ -69,8 +69,6 @@ The tutorials are playable, the commander video appears beside the minimap, and 
 - In an earlier build Natasha sometimes stayed in the enclosure while other allied units moved. The cage fix affects rendering only. Reports should mention whether the gate opened and which units were still inside.
 - The briefing map, weapon effects and formation previews need checking on hardware. Some effects still depend on offscreen passes the renderer skips.
 - The yellow outline around selected units can be missing. This is a lower-priority visual issue.
-- Some text colors are wrong or difficult to read.
-- Water, surf and reflections are approximations. Full campaign completion and every map remain unverified.
 
 ## For developers
 

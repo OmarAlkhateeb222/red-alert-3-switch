@@ -12,6 +12,7 @@ import check_public
 import movie_simd
 import mixer_locals
 import leaf_locals
+import block_locals
 import code_layout
 import scene_perf
 import renderer_coverage
@@ -19,6 +20,40 @@ from shader import world_effects
 
 
 class PublicBuildTests(unittest.TestCase):
+    def test_block_locals_synchronize_before_every_boundary(self):
+        entry = " {\n\tREX_FUNC_PROLOGUE();\n"
+        call = "\t__imp__sub_12345678(ctx, base);\n"
+        run = ("\tctx.r10.u64 = REX_LOAD_U32(ctx.r3.u32 + 4);\n"
+               "\t// use the address for a second load\n"
+               "\tctx.r10.u64 = REX_LOAD_U8(ctx.r10.u32 + ctx.r1.u32);\n"
+               "\tctx.r10.s64 = ctx.r10.s64 + ctx.r3.s64;\n"
+               "\tREX_STORE_U32(ctx.r4.u32, ctx.r10.u32);\n")
+        for boundary in (call, "\tREX_CALL_INDIRECT_FUNC(ctr.u32);\n", "loc_12345678:\n",
+                         "\tif (cr6.eq) return;\n", "\tif (!cr0.eq) goto loc_12345678;\n",
+                         "\tctx.fpscr.disableFlushMode();\n", "\tctx.f1.f64 = double(temp.f32);\n",
+                         "\tctx.r10.u64 = unknown(ctx.r10.u32);\n", "\tctx.r4.u64 = REX_QUERY_TIMEBASE();\n",
+                         "\tREX_MM_STORE_U32(ctx.r4.u32, ctx.r10.u32);\n"):
+            body = entry + run + boundary + run + call + "\treturn;"
+            result = block_locals.lower(body)
+            self.assertEqual(result.count("auto block_r10 = ctx.r10;"), 2)
+            self.assertEqual(result.count("ctx.r10 = block_r10;"), 2)
+            self.assertIn("ctx.r10 = block_r10;\n\t}\n" + boundary + "\t{\n\t\tauto block_r10", result)
+            self.assertIn("REX_STORE_U32(ctx.r4.u32, block_r10.u32);", result)
+            self.assertNotIn("block_r1.", result)
+            self.assertEqual(block_locals.lower(result), result)
+
+    def test_block_locals_reject_unsafe_or_incomplete_input(self):
+        call = "\tREX_CALL_INDIRECT_FUNC(ctr.u32);\n"
+        loop = "\tctx.r3.u64 = ctx.r3.u64 + 4;\n" * 7
+        body = " {\n\tREX_FUNC_PROLOGUE();\n" + call + loop + "\treturn;"
+        self.assertNotEqual(block_locals.lower(body), body)
+        for bad in ("if (cr6.eq)", "ppc_trap(ctx, base, 0);", "std::atomic_thread_fence(order);",
+                    "asm volatile(\"\");", "#if FLAG", "local_r3 = ctx.r3;"):
+            broken = body.replace(call, call + "\t" + bad + "\n")
+            self.assertEqual(block_locals.lower(broken), broken)
+        for untouched in (body.replace(call, ""), body.replace(".u64", ".u32"), body[:-8]):
+            self.assertEqual(block_locals.lower(untouched), untouched)
+
     def test_game_section_order(self):
         layout = code_layout.section_order().splitlines()
         self.assertEqual(layout[1].strip(), "KEEP(*(.crt0))")

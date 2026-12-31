@@ -158,7 +158,7 @@ def build(args, work):
     script("tests/build_pc_codegen", work, "--jobs", str(args.jobs))
     script("tests/translate_game", work, plain)
     script("tests/build_game_archive", work, "--jobs", str(args.jobs), "--movie-neon", "--mixer-locals",
-           "--leaf-locals")
+           "--block-locals")
     script("tests/check_generated", work)
     arm = work / "arm64"
     script("tests/check_link", "--game-archive", arm / "ra3-game.a", "--elf", arm / "ra3-first-boot.elf")

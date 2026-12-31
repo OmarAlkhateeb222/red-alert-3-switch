@@ -10,7 +10,7 @@ import subprocess
 from check_runtime import game_hooks, game_strings, new_files, runtime_flags
 
 
-def build(work, jobs, movie_neon=False, mixer_locals=False, leaf_locals=False):
+def build(work, jobs, movie_neon=False, mixer_locals=False, leaf_locals=False, block_locals=False):
     gen = work / "ra3/generated/default"
     folder = work / "arm64"
     folder.mkdir(exist_ok=True)
@@ -56,9 +56,9 @@ def build(work, jobs, movie_neon=False, mixer_locals=False, leaf_locals=False):
     if mixer_locals:
         import mixer_locals as mixer
         mixer.prepare(gen, files, folder, tuned)
-    if leaf_locals:
+    if leaf_locals or block_locals:
         import leaf_locals as leaves
-        leaves.prepare(gen, files, folder, tuned)
+        leaves.prepare(gen, files, folder, tuned, blocks=block_locals)
 
     def compile_one(name):
         src = tuned.get(name, gen / name)
@@ -105,5 +105,6 @@ if __name__ == "__main__":
     parser.add_argument("--movie-neon", action="store_true", help="Use NEON for the profiled EN/ES movie workers")
     parser.add_argument("--mixer-locals", action="store_true", help="Cache profiled mixer registers between calls")
     parser.add_argument("--leaf-locals", action="store_true", help="Cache registers in call-free guest functions")
+    parser.add_argument("--block-locals", action="store_true", help="Enable leaf locals and cache integer registers between calls")
     args = parser.parse_args()
-    build(args.work.resolve(), args.jobs, args.movie_neon, args.mixer_locals, args.leaf_locals)
+    build(args.work.resolve(), args.jobs, args.movie_neon, args.mixer_locals, args.leaf_locals, args.block_locals)

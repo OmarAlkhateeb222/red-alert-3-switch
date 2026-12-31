@@ -1,6 +1,7 @@
 """Keep integer and vector registers local in call-free integer routines."""
 import re
 
+import block_locals
 import mixer_locals
 import movie_simd
 
@@ -50,16 +51,19 @@ def lower(body):
         return body
 
 
-def prepare(gen, files, folder, tuned):
-    count = 0
+def prepare(gen, files, folder, tuned, *, blocks=False):
+    count = block_count = 0
 
     def replace(match):
-        nonlocal count
+        nonlocal count, block_count
         address, body = match[2], match[3]
         if address in movie_simd.WORKERS or address in mixer_locals.WORKERS:
             return match[0]
         result = lower(body)
         count += result != body
+        if blocks and result == body:
+            result = block_locals.lower(body)
+            block_count += result != body
         return match[1] + result
 
     for name in files:
@@ -71,4 +75,6 @@ def prepare(gen, files, folder, tuned):
             tuned[name] = folder / ("leaf-" + name)
             tuned[name].write_text(result, encoding="utf-8", newline="\n")
     print(f"Cached registers in {count} leaf functions.", flush=True)
-    return count
+    if blocks:
+        print(f"Cached integer registers between calls in {block_count} functions.", flush=True)
+    return count + block_count

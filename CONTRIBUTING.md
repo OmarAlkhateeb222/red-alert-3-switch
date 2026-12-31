@@ -18,7 +18,7 @@ Use [BUILD.md](BUILD.md) for the Windows environment and supported Xbox 360 inpu
 
 1. Validate the input program pair and verify the staged directory. Build an analyzer and translate the private shader catalog from the owner's `system.big`.
 2. Compile the deko3D backend, launcher and SDK runtime with temporary patched SDK files. Build the pinned FFmpeg fork and check that it includes the raw XMA decoder.
-3. Run the PC code generator and apply direct-call optimizations. The ARM64 build applies NEON optimizations to private copies of six verified movie workers. The generated source files remain untouched by that step.
+3. Run the PC code generator and apply direct-call optimizations. The ARM64 build tunes private copies of the movie and audio workers. It also caches registers in selected integer routines that make no guest calls. These steps leave the original generated files untouched.
 4. Audit guest imports and dispatch entries, link the ELF, then package the NRO and verify its contents. See `<work>/first-boot.json` for the local build ID and file inventory. Keep the unstripped ELF for local debugging.
 
 Two console services, `XeKeysConsolePrivateKeySign` and `XeKeysConsoleSignatureVerification`, return `X_STATUS_NOT_SUPPORTED`. Features that rely on those services may fail.
@@ -47,6 +47,8 @@ python tests/renderer_coverage.py "$work\owner"
 The coverage check follows the effect catalog to the compiled pixel programs and vertex layouts. The EN/ES build has 89 effect files, 99 vertex programs sharing 98 layouts and 126 pixel programs. A complete catalog does not guarantee that every pass renders. Add `--log PATH_TO_RA3_SCENE_LOG` to identify skipped shader pairs recorded in 0.26.0 or later. The renderer records the first example for up to 128 pairs. Some entries describe depth or offscreen passes that the Switch renderer replaces. Check the viewport, color mask and rejection reason before routing a pass to the visible scene.
 
 To compare two private ARM64 builds, install `unicorn` and `pyelftools` into your Python environment. Run `python tests/check_movie_jobs.py OLD.elf NEW.elf C:\RA3\work\sd\switch\ra3-first-boot\game\default.xex`. This compares guest memory and registers across 768 synthetic jobs, including misaligned buffers, unusual strides, motion predictors and six-block VP6 macroblocks.
+
+Use the same three arguments with `tests/check_leaf_jobs.py` to compare memory copies, table lookups, and floating-point edge cases. The script counts ARM64 instructions executed on its test inputs. Measure frame rate separately on hardware.
 
 With the same dependencies, run `python tests/check_equal_bytes.py NEW.elf` on an unstripped build. This checks the linked ARM64 texture and mesh comparison routine against synthetic buffers, including single-byte changes and reads next to unmapped pages.
 

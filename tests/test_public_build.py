@@ -11,12 +11,55 @@ import build
 import check_public
 import movie_simd
 import mixer_locals
+import leaf_locals
 import scene_perf
 import renderer_coverage
 from shader import world_effects
 
 
 class PublicBuildTests(unittest.TestCase):
+    def test_leaf_registers_and_early_exits(self):
+        body = " {\n\tREX_FUNC_PROLOGUE();\n" + (
+            "\tctx.r3.u64 = REX_LOAD_U32(ctx.r4.u32);\n"
+            "\tctx.r5.u64 = ctx.r3.u64;\n"
+            "\tctx.v1 = ctx.v0;\n" * 4
+        ) + "\tif (cr6.eq) return;\n\tctx.r4.u32 += 4;\n\treturn;"
+        code = leaf_locals.lower(body)
+        self.assertIn("local_r3.u64 = REX_LOAD_U32(local_r4.u32);", code)
+        first, last, _ = code.split("return;")
+        self.assertIn("if (cr6.eq) {", first)
+        for reg in ("r3", "r4", "v1", "r5"):
+            self.assertIn(f"auto local_{reg} = ctx.{reg};", first)
+            self.assertIn(f"ctx.{reg} = local_{reg};", first.split("if (cr6.eq) {")[1])
+            self.assertIn(f"ctx.{reg} = local_{reg};", last)
+        for line in ("__imp__sub_12345678(ctx, base);", "sub_12345678(ctx, base);",
+                     "REX_CALL_INDIRECT_FUNC(ctr.u32);", "REX_MM_STORE_U32(0, 0);",
+                     "REX_QUERY_TIMEBASE();", "REX_OTHER();", "call(&ctx);",
+                     "ctx.fpscr.disableFlushMode();", "ctx.f0.u64 = ctx.r5.u64;",
+                     "ctx.v1.f32[0] = 0;", "__builtin_trap();",
+                     "if (flag) return;", "std::atomic_thread_fence(order);"):
+            changed = body.replace("ctx.v1 = ctx.v0;", line, 1)
+            self.assertEqual(leaf_locals.lower(changed), changed)
+        self.assertEqual(leaf_locals.lower(body[:-7]), body[:-7])
+
+    def test_leaf_pass_keeps_movie_mixer_and_dispatch(self):
+        body = " {\n\tREX_FUNC_PROLOGUE();\n" + "\tctx.r3.u64 += ctx.r4.u64;\n"*12 + "\treturn;\n}\n"
+        special = [next(iter(jobs.WORKERS)) for jobs in (movie_simd, mixer_locals)]
+        source = "".join("DEFINE_REX_FUNC(sub_" + addr + ")" + body for addr in special)
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            name = "ra3_recomp.1.cpp"
+            original = folder / name
+            original.write_text("original")
+            tuned = {name: folder / "mixer.cpp"}
+            prepared = source + "DEFINE_REX_FUNC(sub_12345678)" + body
+            tuned[name].write_text(prepared, newline="\r\n")
+            self.assertEqual(leaf_locals.prepare(folder, [name, "ra3_register.cpp"], folder, tuned), 1)
+            self.assertTrue(tuned[name].read_text().startswith(source))
+            self.assertEqual(tuned[name].read_text().count("auto local_r3"), 1)
+            self.assertEqual(original.read_text(), "original")
+            self.assertEqual((folder / "mixer.cpp").read_text(), prepared)
+
     def test_constant_pages(self):
         head = "#version 460\nlayout(std140, binding = 0) uniform Consts { vec4 c[256]; };\n"
         pages = world_effects.constant_pages

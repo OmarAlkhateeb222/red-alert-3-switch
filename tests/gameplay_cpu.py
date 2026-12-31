@@ -25,7 +25,47 @@ WORKERS = {
     "823005A0": "62aef8dbb5dce040b316c7934d18ddae8fb9bdc0ec9ce34db7181a2e448f4c29",
     "821DC6F8": "b9a3f41def11e36be5c5f7f8890c2b78ae2c1d33b3b2d7ef15332d57d43eba8c",
     "828D0DB0": "053cd1aa907604cdfc3d74ec815ad7b71b23bfe843c86dc409ba31d280129845",
+    "8253C5F8": "5f9b2e80adc11e1d2c57d95bafb6148452c3d1f385ebd84c7a02fa365d909324",
+    "82266DC0": "8388d5b2f67a510a37f4136d01b22d491c71a422e3a086af8654377afcf421f7",
+    "8252ED90": "addabb871257fb653ae35f67cfb9878e6f69e0192bdba465b1ce523afbffe427",
+    "82412FD0": "f86c698c26d2cae0eeed6ff7f309f88326b0b435b2764e25d9b23b8f22254dd6",
+    "8237F280": "9b9b6cee92d075836b4a82c97c75be3dda72023484d7b22ab0135f2fe9ca336c",
+    "823869F8": "0907f5fa123177869879ddce9157a628aac2c9bae2561022cb3759cf02a71c88",
+    "827DF508": "8304ba0d29c066055e049addbad5a1008f2865f3aa2aa31b566948ed80512c5a",
+    "824B62F8": "246fa207fa1187c310c0c9c84c999852e85d24072762e95ad53932f28b94723c",
+    "822854F8": "8ab19cf1545ec392b019041ae0ff251e9d17e8d06da846b884466e314afa0f0c",
+    "823830E0": "0c4b5be09c849300ac390b6f3764c8664391120100d10b477a6e9407b3586ead",
+    "82412FA0": "1d2ff615086863457970edd833e4af538177ad1b20b5aec4cd3aa0e43a46e2ce",
+    "828D0710": "9b1a618bfdea29e205fc6d1685ed56276fd8917a204b801721c6da6fab221cc9",
+    "828D03E0": "834ea70dc37339b74fa080b96c8a39c52179e8600417f26ae0b71acb0dceb9b2",
+    "827DF558": "868c1c0b3834074f17f64e9c569e9cd01f8c7325c3e8ba9c4cf4150656a70e45",
 }
+
+# Direct calls in frequently sampled grid and unit checks. These helpers
+# land in different translation units. Bring only the private, verified
+# bodies into each caller, leaving the public dispatch entries untouched.
+INLINE = {
+    "8253C5F8": ("82266DC0",),
+    "82266DC0": ("8252ED90",),
+    "82412FD0": ("8237F280", "823869F8", "827DF508"),
+    "822854F8": ("8237F280", "823869F8", "823830E0", "82412FA0"),
+    "828D0710": ("828D03E0",),
+}
+
+
+def inline_calls(name, bodies):
+    body = bodies[name]
+    for callee in INLINE.get(name, ()):
+        call = f"__imp__sub_{callee}(ctx, base);"
+        if body.count(call) != 1:
+            raise ValueError(f"Unexpected direct call from {name} to {callee}")
+        # A separate scope preserves local labels, early returns and stack
+        # stores. Never fold a weak, hooked or indirect dispatch.
+        worker = inline_calls(callee, bodies)
+        body = body.replace(call, "[](PPCContext& __restrict ctx, uint8_t* base) "
+                            "__attribute__((always_inline))" + worker + "\n\t}(ctx, base);")
+    return body
+
 
 # Effective read offsets in dcbt order. A hint must not read through a
 # pointer, fault on a null next node, or affect any guest register.
@@ -336,11 +376,27 @@ def terrain_locals(body):
     return movie_simd.register_locals(body, r"\bctx\.([rf]\d+)\b")
 
 
+def scan_locals(body):
+    # This single-entry, fallthrough loop has no guest calls or stores.
+    # Keep the running counts and cursor in host registers until the last
+    # item. All indirect dispatches are downstream of the writeback.
+    start = body.index("loc_827DF5C0:")
+    end = body.index("\n", body.index("goto loc_827DF5C0;"))
+    loop = body[start:end]
+    regs = sorted(set(re.findall(r"\bctx\.(r\d+)\b", loop)))
+    init = "".join(f"\t\tauto scan_{r} = ctx.{r};\n" for r in regs)
+    save = "".join(f"\t\tctx.{r} = scan_{r};\n" for r in regs)
+    loop = re.sub(r"\bctx\.(r\d+)\b", r"scan_\1", loop)
+    return body[:start] + "\t{\n" + init + loop + "\n" + save + "\t}" + body[end:]
+
+
 def lower(name, body):
     if sha256(body.encode()).hexdigest() != WORKERS[name]:
         raise ValueError(f"Unexpected gameplay worker {name}")
     if name == "82236FB0":
         return masked_callbacks(body)
+    if name == "827DF558":
+        return scan_locals(body)
     if name in PREFETCH:
         hints = iter(PREFETCH[name])
 
@@ -358,7 +414,7 @@ def lower(name, body):
         return probe_table(body)
     if name == "822F7540":
         return terrain_locals(body)
-    if name in ("828798A8", "828D0DB0", "821F9738"):
+    if name in ("828798A8", "828D0DB0", "821F9738", "828D0710"):
         # Keep integer scratch state local. Caching the vector registers
         # changed NaN sign and payload propagation in the constraint solver.
         # Leave all FP/vector state in place and flush before each call.
@@ -376,6 +432,7 @@ def lower(name, body):
 def prepare(gen, files, folder, tuned):
     seen = Counter()
     forwarded = 0
+    bodies, callers = {}, {}
 
     def transform(match):
         nonlocal forwarded
@@ -387,14 +444,26 @@ def prepare(gen, files, folder, tuned):
             result = forward_stack(body)
             forwarded += body.count("REX_LOAD_") - result.count("REX_LOAD_")
             body = result
-        if body == match[3]:
-            return match[0]
-        # Scope the stronger optimization to the two integer-only probes.
+        if name in WORKERS:
+            bodies[name] = body
+        # Scope the stronger optimization to specific integer-only paths.
         # Applying it across the translation unit regresses other hot loops.
-        if name in ("821E31E8", "823005A0"):
+        if name in INLINE or name in ("821E31E8", "823005A0", "824B62F8", "827DF558"):
             return (f'REX_EXTERN(__imp__sub_{name}) __attribute__((optimize("O2")));\n'
                     + match[1] + body)
-        return match[1] + body
+        return match[0] if body == match[3] else match[1] + body
+
+    def expand(match):
+        name = match[2]
+        if name not in INLINE:
+            return match[0]
+        body = inline_calls(name, bodies)
+        # Each shard's generated header only declares its own dependencies.
+        # Declare any remaining out-of-line calls brought in from other shards.
+        def calls(text):
+            return set(re.findall(r"__imp__sub_[0-9A-F]{8}(?=\(ctx, base\);)", text))
+        extra = sorted(calls(body) - calls(match[3]))
+        return "".join(f"REX_EXTERN({symbol});\n" for symbol in extra) + match[1] + body
 
     for name in files:
         if not name.startswith("ra3_recomp."):
@@ -408,7 +477,13 @@ def prepare(gen, files, folder, tuned):
         if "ra3_vector_store(" in code:
             code = STORE + code
         tuned[name] = folder / ("cpu-" + name)
-        tuned[name].write_text(code, encoding="utf-8", newline="\n")
+        if any(f"DEFINE_REX_FUNC(sub_{addr})" in code for addr in INLINE):
+            callers[name] = code
+        else:
+            tuned[name].write_text(code, encoding="utf-8", newline="\n")
     if seen != Counter(WORKERS.keys()):
         raise ValueError(f"Missing or duplicate gameplay workers: {seen}")
+    # Wait for all callees to pass their digest check, in any shard order.
+    for name, code in callers.items():
+        tuned[name].write_text(leaf_locals.ENTRY.sub(expand, code), encoding="utf-8", newline="\n")
     print(f"Optimized {len(seen)} verified gameplay routines and forwarded {forwarded} stack reads.", flush=True)

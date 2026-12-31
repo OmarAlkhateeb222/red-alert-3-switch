@@ -84,6 +84,45 @@ class PublicBuildTests(unittest.TestCase):
         with TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "Missing or duplicate"):
             gameplay_cpu.prepare(Path(tmp), [], Path(tmp), {})
 
+    def test_gameplay_inline_is_scoped_and_requires_unique_direct_calls(self):
+        calls = {"A": ("B",), "B": ("C",)}
+        direct = "__imp__sub_B(ctx, base);"
+        bodies = {"A": " {\n\t" + direct + "\n\treturn;",
+                  "B": " {\n\t__imp__sub_C(ctx, base);\n\treturn;",
+                  "C": " {\n\tsub_B(ctx, base);\n\tREX_CALL_INDIRECT_FUNC(target);\n\treturn;"}
+        with patch.dict(gameplay_cpu.INLINE, calls, clear=True):
+            result = gameplay_cpu.inline_calls("A", bodies)
+            self.assertEqual(result.count("always_inline"), 2)
+            self.assertEqual(result.count("return;"), 3)
+            self.assertIn("sub_B(ctx, base);", result)
+            self.assertIn("REX_CALL_INDIRECT_FUNC(target);", result)
+            self.assertNotIn("__imp__", result)
+            for bad in ("", direct + direct):
+                with self.assertRaisesRegex(ValueError, "Unexpected direct call"):
+                    gameplay_cpu.inline_calls("A", {**bodies, "A": bad})
+
+    def test_gameplay_inline_across_shards_preserves_standalone_entry(self):
+        from hashlib import sha256
+        caller, callee = "AAAAAAAA", "BBBBBBBB"
+        bodies = {caller: " {\n\t__imp__sub_BBBBBBBB(ctx, base);\n\treturn;",
+                  callee: " {\n\t__imp__sub_CCCCCCCC(ctx, base);\n\treturn;"}
+        digests = {k: sha256(v.encode()).hexdigest() for k, v in bodies.items()}
+        with TemporaryDirectory() as tmp, patch.dict(gameplay_cpu.WORKERS, digests, clear=True), \
+                patch.dict(gameplay_cpu.INLINE, {caller: (callee,)}, clear=True):
+            root = Path(tmp)
+            files = ["ra3_recomp.1.cpp", "ra3_recomp.2.cpp"]
+            for file, addr in zip(files, (caller, callee)):
+                (root / file).write_text(f"DEFINE_REX_FUNC(sub_{addr})" + bodies[addr] + "\n}\n")
+            for order in (files, files[::-1]):
+                tuned = {}
+                gameplay_cpu.prepare(root, order, root, tuned)
+                result = tuned[files[0]].read_text()
+                self.assertIn("REX_EXTERN(__imp__sub_CCCCCCCC);", result)
+                self.assertIn("__imp__sub_CCCCCCCC(ctx, base);", result)
+                self.assertNotIn("__imp__sub_BBBBBBBB(ctx, base);", result)
+                self.assertNotIn(files[1], tuned)
+                self.assertIn("DEFINE_REX_FUNC(sub_BBBBBBBB)", (root / files[1]).read_text())
+
     def test_gameplay_prefetch_uses_next_node_without_a_load(self):
         from hashlib import sha256
         body = " {\n\t// dcbt r11,r30\n\treturn;"

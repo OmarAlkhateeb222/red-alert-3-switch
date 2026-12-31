@@ -21,9 +21,14 @@ class CPU(Gameplay):
         self.cpu.mem_map(BASE + 0x80000, 0x180000)
         self.cpu.mem_map(BASE + 0x82000000, len(constants))
         self.cpu.mem_write(BASE + 0x82000000, constants)
+        self.cpu.mem_map(BASE + 0x82B17000, 4096)
+        self.cpu.mem_map(BASE + 0x82B2A000, 4096)
+        self.cpu.mem_write(BASE + 0x82B17D3C, struct.pack(">I", 0x20000))
         self.direct.update({self.pc[k]: k for k in (
             "821FF7B8", "822928B8", "82238D98", "827F1D00", "822347B0", "822BFB00",
-            "8222A210", "821DA1D0")})
+            "8222A210", "821DA1D0", "825366D8", "822397D8", "824697D0", "824698E8",
+            "82469958", "824B6108", "823EEB08", "8237F5D8", "82415518",
+            "82271F58", "8254C4F0", "822E45B0")})
         symbols = subprocess.check_output(["aarch64-none-elf-nm", "-g", elf], text=True)
         self.copy = next((int(s.split()[0], 16) for s in symbols.splitlines()
                           if s.endswith(" T Ra3CopyBlocks")), None)
@@ -56,6 +61,7 @@ class CPU(Gameplay):
 
     def execute_job(self, name, args, memory, ctx, returns):
         self.trace, self.requests, self.returns = [], [], returns
+        self.cpu.mem_write(BASE + 0x82B2AFC0, struct.pack(">I", returns.get("mode", 0)))
         self.cpu.reg_write(UC_ARM64_REG_FPCR, struct.unpack_from("<I", ctx, CSR)[0] & FLUSH)
         result = self.run(name, args, memory, 0, context=ctx, limit=5000000)
         return *result, self.trace, self.cpu.reg_read(UC_ARM64_REG_FPCR)
@@ -146,7 +152,158 @@ def copy_boundaries():
             yield "8281C940", (0x100000, 0x10000 + off, 0x40080 + extra), large, ctx, {}, extra >= 0
 
 
+def grid_fixtures():
+    rng = Random(2622)
+    seed = rng.randbytes(0x80000)
+    outer, table, overlay = 0x18000, 0x30000, 0x40000
+    # Include both edges, every early rejection, stale overlay entries,
+    # fallbacks, mismatched layers and first-use initialization.
+    points = ((1, 1), (8, 8), (3, 4), (2, 1), (1, 2), (5, 6), (7, 5),
+              (0xffffffff, 1), (9, 4), (3, 0x80000000), (2, 9))
+    for layer in (0, 1, 2, 9, 15, 16, 63, 0xffffffff):
+        for i, (x, y) in enumerate(points):
+            for mode in range(3):
+                buf = bytearray(seed)
+                struct.pack_into(">I", buf, outer, ROOT)
+                struct.pack_into(">I", buf, ROOT+4, table)
+                struct.pack_into(">4i", buf, ROOT+12, 1, 1, 8, 8)
+                if 2 <= layer < 16:
+                    sub = ROOT + 65536 + 19768 + 60*layer
+                    struct.pack_into(">5I", buf, sub+4, overlay if mode else 0, 6, 6, 2, 2)
+                for offset in range(9):
+                    struct.pack_into(">I", buf, table+4*offset, POOL+offset*512)
+                    struct.pack_into(">I", buf, overlay+4*offset, POOL+0x2000+offset*512)
+                if 1 <= x <= 8 and 1 <= y <= 8:
+                    bits = ((layer ^ (i == 3)) & 63) << 22
+                    slot = rng.getrandbits(32) if mode == 1 else 0
+                    struct.pack_into(">II", buf, POOL+x*512+y*48+12, bits, slot)
+                    if 2 <= x < 8 and 2 <= y < 8:
+                        flags = 0x50000000 if mode == 2 and i == 2 else 0
+                        cell = POOL+0x2000+(x-2)*512+(y-2)*48
+                        struct.pack_into(">II", buf, cell+12, bits | flags, slot)
+                for name, obj in (("8253C5F8", outer), ("82266DC0", ROOT)):
+                    yield name, (obj, layer, x, y), bytes(buf), rng.randbytes(4096), {}, False
+
+
+def unit_fixtures():
+    rng = Random(2623)
+    seed = rng.randbytes(0x80000)
+    table, owner, link, record = 0x20000, 0x24000, 0x26000, 0x27000
+    for index in (0xffffffff, 0, 1, 19, 20, 0x100000002):
+        for i in range(32):
+            buf = bytearray(seed)
+            def word(addr, value):
+                struct.pack_into(">I", buf, addr, value & 0xffffffff)
+            word(ROOT+156, POOL if i else 0)
+            word(ROOT+4, record)
+            word(record+196, (i & 16) << 18)
+            word(table+4*((index+12) & 0xffffffff), owner)
+            word(owner+16, link if i != 1 else 0)
+            word(link, record)
+            word(record+4, 1 if i != 2 else 0)
+            word(owner+44, i & 1)
+            word(owner+140, POOL if i & 4 else 0)
+            word(POOL, VTABLE)
+            word(VTABLE+44, TARGET)
+            returns = {"indirect": (0, 1, 256, 257)[(i >> 1) & 3]}
+            yield "82412FD0", (ROOT, index), bytes(buf), rng.randbytes(4096), returns, False
+            word(ROOT+1224, index if i & 1 else index+1)
+            word(record+192, 16 if i & 2 else 0)
+            word(ROOT+136, (16 if i & 4 else 0) | (8192 if i & 8 else 0))
+            word(ROOT+128, 16 if i & 16 else 0)
+            word(ROOT+244, POOL if i & 4 else 0)
+            word(ROOT+620, i & 1)
+            word(ROOT+256, ROOT+256 if i & 2 else POOL)
+            word(ROOT+536, index if i & 8 else index+1)
+            yield "824B62F8", (ROOT, index), bytes(buf), rng.randbytes(4096), {}, False
+
+
+def scan_fixtures():
+    rng = Random(2624)
+    seed = rng.randbytes(0x80000)
+    table, owners, link, record, entries = 0x20000, 0x24000, 0x26000, 0x27000, 0x30000
+    for i in range(32):
+        buf = bytearray(seed)
+        def word(addr, value):
+            struct.pack_into(">I", buf, addr, value)
+        count = (0, 1, 5, 32)[i % 4]
+        word(ROOT+180, POOL if count else 0)
+        word(link, record)
+        word(record+4, 1)
+        for j in range(20):
+            word(record+36+4*j, 1+j % 4)
+        word(POOL-16, VTABLE)
+        word(VTABLE+44, TARGET)
+        word(VTABLE+24, TARGET)
+        for j in range(21):
+            # Empty, partially filled and full output buffers.
+            start = entries+j*256
+            struct.pack_into(">III", buf, ROOT+456+16*j, start, start+4*(j % 5), start+4*(j % 21))
+            if j < 20:
+                owner = owners+256*j
+                word(table+48+4*j, owner if j < (0, 1, 9, 20)[i//4 % 4] else 0)
+                word(owner+16, link if j % 3 else 0)
+                word(owner+44, j % 2)
+                word(owner+140, POOL-16 if j % 5 else 0)
+                word(owner+32, j)
+        for j in range(count):
+            node, props = POOL+256*j, 0x60000+256*j
+            word(node+124, node+256 if j+1 < count else 0)
+            word(node+4, props)
+            word(node+156, record if j % 3 else 0)
+            word(props+196, (j & 1) << 22)
+            word(props+20, props)
+            word(props+80, j % 2)
+        returns = {"8237F5D8": owners if i & 4 else 0, "82415518": POOL-16 if i & 8 else 0,
+                   "indirect": i % 3, "82271F58": int(i >= 16)}
+        yield "822854F8", (ROOT,), bytes(buf), rng.randbytes(4096), returns, False
+
+    # Exercise the cached result, null entries, both counters, the
+    # sentinel in each mode and callbacks that can clobber scratch state.
+    for i in range(128):
+        buf = bytearray(seed)
+        index = (0, 1, 19, 0x100000002)[i % 4]
+        if i < 2:
+            index = (0xffffffff, 20)[i]
+        key = index & 31
+        count = (0, 1, 8, 127)[(i // 4) % 4]
+        word(ROOT+36+4*key, 2 if i in (2, 3) else 0)
+        word(ROOT+116+4*key, i % 5)
+        word(ROOT+4, link if i & 4 else 0)
+        word(ROOT+8, link if i & 8 else 0)
+        word(link, VTABLE)
+        for offset in (8, 12, 16):
+            word(VTABLE+offset, TARGET)
+        word(ROOT+28, entries)
+        word(ROOT+32, count)
+        buf[ROOT+249] = i & 1
+        for j in range(count):
+            node = POOL+64*j
+            kind = i // 16 if i < 96 else (j+i) % 6
+            word(entries+16*j, node if kind else 0)
+            buf[node+50] = int(kind == 1)
+            struct.pack_into(">H", buf, node+4+2*key, (0, 1, 0, 65535, 17, 65535)[kind])
+        returns = {"mode": (0, 1, 3, 4)[i % 4], "indirect": i % 2}
+        yield "827DF558", (ROOT, index), bytes(buf), rng.randbytes(4096), returns, False
+
+    # Reorder a node at the head or in the middle of a doubly linked list.
+    for count in (1, 2, 8, 64, 257):
+        for i in range(16):
+            buf = bytearray(seed)
+            word(ROOT, POOL+64*(count-1))
+            for j in range(count):
+                node = POOL+64*j
+                word(node, node+64 if j+1 < count else 0)
+                word(node+4, node-64 if j else 0)
+                word(node+24, (0, 1, count-j, j)[i % 4])
+                struct.pack_into(">H", buf, node+30, (0, j, count-j, j % 3)[i//4])
+            yield "828D0710", (ROOT, POOL+64*(count//3)), bytes(buf), rng.randbytes(4096), {}, False
+
+
 def fixtures():
+    yield from scan_fixtures()
+    yield from grid_fixtures()
+    yield from unit_fixtures()
     yield from lookup_fixtures()
     yield from terrain_fixtures()
     yield from copy_boundaries()

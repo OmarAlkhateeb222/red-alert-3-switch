@@ -131,6 +131,39 @@ class PublicBuildTests(unittest.TestCase):
         self.assertIn("__builtin_prefetch(base + uint32_t(r30.u32 + 1137u), 0, 3)", changed)
         self.assertNotIn("REX_LOAD", changed)
 
+    def test_scalar_pair_writes_back_only_at_outer_exit(self):
+        mode = gameplay_cpu.SCALAR_MODE
+        call = "__imp__sub_827DEF40(ctx, base);"
+        entry = " {\n\tREX_FUNC_PROLOGUE();\n"
+        body = entry + "\t" + call + "\n" + mode + "\tctx.f0.f64 = ctx.f1.f64;\n\treturn;"
+        worker = (entry + "\tif (ctx.r4.s32 < 0) {\n" + mode + "\t\treturn;\n\t}\n" +
+                  mode + "\tctx.f1.f64 = 1.0;\n\treturn;")
+        result = gameplay_cpu.scalar_pair("827DFBA0", body, call, worker)
+        self.assertEqual(result.count(mode), 2)
+        self.assertNotIn(call, result)
+        self.assertIn("pair_f0.f64 = pair_f1.f64;", result)
+        self.assertIn("if (pair_r4.s32 < 0)", result)
+        self.assertGreater(result.index("ctx.f1 = pair_f1;"), result.index("}();"))
+        for unsafe in ("REX_CALL_INDIRECT_FUNC(target);", "ppc_trap(ctx, base, 0);",
+                       "ctx.fpscr.enableFlushMode();", call):
+            with self.assertRaisesRegex(ValueError, "Unexpected call or mode"):
+                gameplay_cpu.scalar_pair("827DFBA0", body, call, worker + unsafe)
+        with self.assertRaisesRegex(ValueError, "one final scalar return"):
+            gameplay_cpu.scalar_pair("827DFBA0", body + "\n\treturn;", call, worker)
+        with self.assertRaisesRegex(ValueError, "both height paths"):
+            gameplay_cpu.scalar_pair("827DFBA0", body, call, worker.replace(mode, "", 1))
+
+    def test_active_bits_keeps_per_dispatch_load_and_zero_guard(self):
+        call = ("\tctx.r5.u64 = r28.u64;\n\tctx.r4.u64 = REX_LOAD_U32(r31.u32 + 4);\n"
+                "\t__imp__sub_AAAAAAAA(ctx, base);\n")
+        body = "loc_A:\n\told_test();\n" + call + "loc_B:\n\told_shift();\nloc_C:\n\treturn;"
+        result = gameplay_cpu.active_bits(body, "A", "B", "C")
+        self.assertNotIn("old_", result)
+        self.assertLess(result.index("while (r30.u32)"), result.index("__builtin_ctz"))
+        self.assertLess(result.index("__builtin_ctz"), result.index(call))
+        self.assertLess(result.index(call), result.index("r30.u32 - 1u"))
+        self.assertTrue(result.endswith("loc_C:\n\treturn;"))
+
     def test_block_locals_synchronize_before_every_boundary(self):
         entry = " {\n\tREX_FUNC_PROLOGUE();\n"
         call = "\t__imp__sub_12345678(ctx, base);\n"

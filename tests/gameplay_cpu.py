@@ -39,10 +39,25 @@ WORKERS = {
     "828D0710": "9b1a618bfdea29e205fc6d1685ed56276fd8917a204b801721c6da6fab221cc9",
     "828D03E0": "834ea70dc37339b74fa080b96c8a39c52179e8600417f26ae0b71acb0dceb9b2",
     "827DF558": "868c1c0b3834074f17f64e9c569e9cd01f8c7325c3e8ba9c4cf4150656a70e45",
+    "82218F10": "06369415f920b746d1d912989a842c6c1eab73307a5e6674c9713128b417dc71",
+    "82546AD8": "b01fb9a195972c69ed585d0dec88a746fd6733646306620cb6d88ba3d5ec437c",
+    "82532020": "86ec0214f0a5677fc5a441fd6638bc04b2add6df0915d7b7e7a8a28cacafbc28",
+    "825444E0": "0ec2d121189f9bbebff8faf1844c8ffec5a396889ff7811260c3f6dc1471ff8f",
+    "827DEF40": "d7710bcda57bec796f39755404098456756edc495e175866b233ce601717eb28",
+    "827DFBA0": "0116e0479dcecf0d217ac488a7c51df2a6c30cb282249d241289f9347940eebe",
+    "82534D50": "83f9027697eeddafa8c5151d8a9e1311781e622ff391fadcb56af437ae9404c0",
+    "82539D80": "08cc0dfd6f52c8ece3ebcb7f25e3b0a2e85f1fc8db7df177d44f33267375032d",
+    "82534418": "9aa6d4914cc59b79c6394cc86766653759162550440b696a3e50f14a4a376b6e",
+    "823CE998": "737f3bf6efab10e4bdffd7de9187cb36339ec90ca62c5871272c3dd879103989",
+    "827E0C08": "0d7b274269f8f2e22851f75ddb23cbd637c2133763dec5e6966c13bf83bf36af",
+    "827E0CD0": "68daf1a4b75cac51722fdf2db24e71d3d2a43153398f984452e1b68d0640e492",
+    "827DEFA0": "ad1d5a61b1c2d73b4ce765311c8f766b3c3cf22151182c17f43f887b01f52ddf",
+    "827DFE88": "7bec1f6e78ac26d5cc9c3d6b533804381e1cbfa4b8dac3c03ac4c5793b0415aa",
+    "827DFF88": "66843158832fe89f6e526bcf6b659814364dcd3500671699feb544eb9f788d5c",
 }
 
-# Direct calls in frequently sampled grid and unit checks. These helpers
-# land in different translation units. Bring only the private, verified
+# Direct calls in frequently sampled grid, geometry and unit checks.
+# These helpers land in different translation units. Bring only verified
 # bodies into each caller, leaving the public dispatch entries untouched.
 INLINE = {
     "8253C5F8": ("82266DC0",),
@@ -50,7 +65,47 @@ INLINE = {
     "82412FD0": ("8237F280", "823869F8", "827DF508"),
     "822854F8": ("8237F280", "823869F8", "823830E0", "82412FA0"),
     "828D0710": ("828D03E0",),
+    "82546AD8": ("82218F10", "82532020"),
+    "82218F10": ("8252ED90",),
+    "825444E0": ("823005A0",),
+    "827DFBA0": ("827DEF40",),
+    "82539D80": ("82534D50",),
+    "82534418": ("82266DC0", "823CE998"),
+    "827E0C08": ("827DEFA0", "827DFE88"),
+    "827E0CD0": ("827DEFA0", "827DFF88"),
 }
+SCALAR_CALLERS = {"827DFBA0", "82539D80"}
+SCALAR_MODE = "\tctx.fpscr.disableFlushMode();\n"
+
+
+def scalar_pair(name, body, call, worker):
+    # Both digest-checked callers have one exit. Their helper can return
+    # early, but no other guest function can observe intermediate registers.
+    if body.count("return;") != 1 or not body.endswith("\treturn;"):
+        raise ValueError("Expected one final scalar return")
+    if name == "82539D80":
+        # Scalar mode is selected before entering the segment loop, even on
+        # the zero-length path. No vector instructions occur in the loop.
+        head, tail = body.split("loc_82539EB4:")
+        if SCALAR_MODE not in head or call not in tail:
+            raise ValueError("Expected scalar mode before the segment loop")
+        body = head + "loc_82539EB4:" + tail.replace(SCALAR_MODE, "")
+        worker = worker.replace(SCALAR_MODE, "")
+    else:
+        # Both branches of the height lookup already select scalar mode.
+        if worker.count(SCALAR_MODE) != 2 or SCALAR_MODE in body.partition(call)[0]:
+            raise ValueError("Expected both height paths to select scalar mode")
+        body = body.replace(SCALAR_MODE, "")
+    merged = body.replace(call, "[&]() __attribute__((always_inline))" + worker + "\n\t}();")
+    if any(token in merged for token in ("__imp__", "REX_CALL", "ppc_trap", "enableFlushMode")):
+        raise ValueError("Unexpected call or mode switch in scalar pair")
+    reg = re.compile(r"\bctx\.([rf]\d+)\b")
+    regs = sorted(set(reg.findall(merged)))
+    init = "".join(f"\n\tauto pair_{r} = ctx.{r};" for r in regs)
+    save = "".join(f"\tctx.{r} = pair_{r};\n" for r in regs)
+    entry = "REX_FUNC_PROLOGUE();"
+    merged = reg.sub(r"pair_\1", merged).replace(entry, entry + init, 1)
+    return merged.removesuffix("\treturn;") + save + "\treturn;"
 
 
 def inline_calls(name, bodies):
@@ -62,6 +117,8 @@ def inline_calls(name, bodies):
         # A separate scope preserves local labels, early returns and stack
         # stores. Never fold a weak, hooked or indirect dispatch.
         worker = inline_calls(callee, bodies)
+        if name in SCALAR_CALLERS:
+            return scalar_pair(name, body, call, worker)
         body = body.replace(call, "[](PPCContext& __restrict ctx, uint8_t* base) "
                             "__attribute__((always_inline))" + worker + "\n\t}(ctx, base);")
     return body
@@ -390,6 +447,21 @@ def scan_locals(body):
     return body[:start] + "\t{\n" + init + loop + "\n" + save + "\t}" + body[end:]
 
 
+def active_bits(body, start, resume, end):
+    # The original zero guard dominates the loop. Visit set bits in
+    # ascending order, preserving the mask snapshot for this cell and
+    # reloading the grid pointer for each dispatch. The last set bit
+    # always made the last call, so its returned r11 stays observable.
+    head, tail = body.split(f"loc_{start}:")
+    loop, rest = tail.split(f"loc_{end}:")
+    call = loop[loop.index("\tctx.r5.u64 = r28.u64;"):loop.index(f"loc_{resume}:")]
+    return (head + "\twhile (r30.u32) {\n"
+            "\t\tr28.u64 = __builtin_ctz(r30.u32);\n"
+            "\t\tctx.r11.u64 = 1;\n" + call +
+            "\t\tr30.u64 = r30.u32 & (r30.u32 - 1u);\n"
+            "\t}\n" + f"loc_{end}:" + rest)
+
+
 def lower(name, body):
     if sha256(body.encode()).hexdigest() != WORKERS[name]:
         raise ValueError(f"Unexpected gameplay worker {name}")
@@ -397,6 +469,26 @@ def lower(name, body):
         return masked_callbacks(body)
     if name == "827DF558":
         return scan_locals(body)
+    if name == "827E0C08":
+        return active_bits(body, "827E0C8C", "827E0CA4", "827E0CB0")
+    if name == "827E0CD0":
+        return active_bits(body, "827E0D54", "827E0D6C", "827E0D78")
+    if name == "82534418":
+        # Each branch stores the two sign-extended coordinates in turn.
+        # Keep those stores and forward their bits across the conversion
+        # instructions. Preserve all FP mode checks following a guest call.
+        body = body.replace("ctx.f0.u64 = REX_LOAD_U64(ctx.r1.u32 + 80);",
+                            "ctx.f0.s64 = ctx.r6.s32;")
+        body = body.replace("ctx.f13.u64 = REX_LOAD_U64(ctx.r1.u32 + 80);",
+                            "ctx.f13.u64 = ctx.r9.u64;")
+        start = body.index("loc_8253447C:")
+        end = body.index("__imp__sub_82266DC0(ctx, base);", start)
+        return body[:start] + body[start:end].replace(SCALAR_MODE, "") + body[end:]
+    if name == "82534D50":
+        # The standalone entry still needs its first scalar mode check.
+        head, _, tail = body.rpartition(SCALAR_MODE)
+        body = head + tail
+        return movie_simd.register_locals(body, r"\bctx\.([rf]\d+)\b")
     if name in PREFETCH:
         hints = iter(PREFETCH[name])
 
@@ -435,7 +527,7 @@ def prepare(gen, files, folder, tuned):
     bodies, callers = {}, {}
 
     def transform(match):
-        nonlocal forwarded
+        nonlocal forwarded, has_callers
         name, body = match[2], match[3]
         if name in WORKERS:
             seen[name] += 1
@@ -446,9 +538,13 @@ def prepare(gen, files, folder, tuned):
             body = result
         if name in WORKERS:
             bodies[name] = body
-        # Scope the stronger optimization to specific integer-only paths.
-        # Applying it across the translation unit regresses other hot loops.
-        if name in INLINE or name in ("821E31E8", "823005A0", "824B62F8", "827DF558"):
+        if name in INLINE:
+            has_callers = True
+            # Match the SDK header's optimization level so GCC can inline
+            # floating-point condition checks inside the loop.
+            if name in SCALAR_CALLERS or name == "82534418":
+                return match[1] + body
+        if name in INLINE or name in ("821E31E8", "823005A0", "824B62F8", "827DF558", "827DEF40"):
             return (f'REX_EXTERN(__imp__sub_{name}) __attribute__((optimize("O2")));\n'
                     + match[1] + body)
         return match[0] if body == match[3] else match[1] + body
@@ -465,22 +561,23 @@ def prepare(gen, files, folder, tuned):
         extra = sorted(calls(body) - calls(match[3]))
         return "".join(f"REX_EXTERN({symbol});\n" for symbol in extra) + match[1] + body
 
-    for name in files:
-        if not name.startswith("ra3_recomp."):
+    for unit in files:
+        if not unit.startswith("ra3_recomp."):
             continue
-        original = tuned.get(name, gen / name).read_text(encoding="utf-8")
+        original = tuned.get(unit, gen / unit).read_text(encoding="utf-8")
+        has_callers = False
         code = leaf_locals.ENTRY.sub(transform, original)
-        if code == original:
+        if code == original and not has_callers:
             continue
         if "ra3_copy_prefix(" in code:
             code = COPY + code
         if "ra3_vector_store(" in code:
             code = STORE + code
-        tuned[name] = folder / ("cpu-" + name)
-        if any(f"DEFINE_REX_FUNC(sub_{addr})" in code for addr in INLINE):
-            callers[name] = code
+        tuned[unit] = folder / ("cpu-" + unit)
+        if has_callers:
+            callers[unit] = code
         else:
-            tuned[name].write_text(code, encoding="utf-8", newline="\n")
+            tuned[unit].write_text(code, encoding="utf-8", newline="\n")
     if seen != Counter(WORKERS.keys()):
         raise ValueError(f"Missing or duplicate gameplay workers: {seen}")
     # Wait for all callees to pass their digest check, in any shard order.

@@ -12,12 +12,41 @@ import check_public
 import movie_simd
 import mixer_locals
 import leaf_locals
+import code_layout
 import scene_perf
 import renderer_coverage
 from shader import world_effects
 
 
 class PublicBuildTests(unittest.TestCase):
+    def test_game_section_order(self):
+        layout = code_layout.section_order().splitlines()
+        self.assertEqual(layout[1].strip(), "KEEP(*(.crt0))")
+        names = code_layout.MAIN + code_layout.RENDER + code_layout.AUDIO
+        self.assertEqual(len(names), len(set(names)))
+        for i, name in enumerate(names):
+            self.assertRegex(name, r"^[A-F0-9]{8}$")
+            self.assertEqual(layout[3+i].strip(), f"*(.text.__imp__sub_{name})")
+        self.assertEqual(layout[-2].strip(), "*(SORT_BY_NAME(.text.__imp__sub_*))")
+
+    def test_guarded_lookup_only_caches_after_check(self):
+        guard = "\tif (ctx.r7.s32 == 0 || ctx.r7.u32 < 0u) ppc_trap(ctx, base, 0);"
+        entry = " {\n\tREX_FUNC_PROLOGUE();\n\tctx.r7.u64 = REX_LOAD_U32(ctx.r4.u32);\n"
+        walk = "\nloc_12345678:\n" + "\tctx.r3.u64 += ctx.r7.u64;\n"*12 + "\treturn;"
+        body = entry + guard + walk
+        code = leaf_locals.lower(body)
+        self.assertTrue(code.startswith(entry + guard + "\n\tauto local_"))
+        self.assertIn("local_r3.u64 += local_r7.u64;", code)
+        self.assertIn("ctx.r3 = local_r3;", code)
+        for extra in ("\tgoto loc_12345678;\n", "\treturn;\n", "loc_ABCDEFAB:\n",
+                      guard + "\n", "\tif (cr6.lt) {\n", "\tcall(ctx);\n"):
+            changed = entry + extra + guard + walk
+            self.assertEqual(leaf_locals.lower(changed), changed)
+        for other in (guard.replace("base, 0", "base, 1"), guard.replace("r7.u32", "r6.u32"),
+                      guard + "\n\tREX_CALL_INDIRECT_FUNC(ctr.u32);", guard + "\n\tcall(ctx);"):
+            changed = entry + other + walk
+            self.assertEqual(leaf_locals.lower(changed), changed)
+
     def test_leaf_registers_and_early_exits(self):
         body = " {\n\tREX_FUNC_PROLOGUE();\n" + (
             "\tctx.r3.u64 = REX_LOAD_U32(ctx.r4.u32);\n"

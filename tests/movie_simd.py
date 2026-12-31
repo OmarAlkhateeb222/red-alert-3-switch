@@ -162,17 +162,22 @@ def interpolate(body, address):
     return body[:start] + prefix + body[start:]
 
 
-def register_locals(body, pattern):
+def register_locals(body, pattern, *, after=None):
     """Keep guest registers local, synchronizing at every call and return."""
     # Guest byte loads/stores cannot alias the host CPU context. Make that
     # separation visible to GCC without assuming anything about the relative
     # addresses of the input, scratch space, coefficient tables and output.
+    if body.count("REX_FUNC_PROLOGUE();") != 1 or (after and body.count(after) != 1):
+        raise ValueError("Expected one register initialization point")
+    prefix = ""
+    if after:
+        prefix, marker, body = body.partition(after)
+        prefix += marker
     register = re.compile(pattern)
     registers = sorted(set(register.findall(body)))
     calls = re.compile(r"^[ \t]*__imp__sub_[0-9A-F]{8}\(ctx, base\);$", re.M)
     exits = re.compile(r"^[ \t]*return;$", re.M)
     if (not registers or not exits.search(body) or body.count("return") != len(exits.findall(body))
-            or body.count("REX_FUNC_PROLOGUE();") != 1
             or body.count("__imp__") != len(calls.findall(body)) or "REX_CALL" in body
             or re.search(r"\bctx\b(?!\.)", calls.sub("", body))):
         raise ValueError("Unexpected worker call boundary")
@@ -180,9 +185,12 @@ def register_locals(body, pattern):
     save = "".join(f"\n\tctx.{r} = local_{r};" for r in registers)
     load = "".join(f"\n\tlocal_{r} = ctx.{r};" for r in registers)
     body = register.sub(r"local_\1", body)
-    body = body.replace("REX_FUNC_PROLOGUE();", "REX_FUNC_PROLOGUE();" + init)
+    if after:
+        prefix += init
+    else:
+        body = body.replace("REX_FUNC_PROLOGUE();", "REX_FUNC_PROLOGUE();" + init)
     body = calls.sub(lambda m: save + "\n\t" + m[0].strip() + load, body)
-    return exits.sub(save + "\n\treturn;", body)
+    return prefix + exits.sub(save + "\n\treturn;", body)
 
 
 def scalar_locals(body):

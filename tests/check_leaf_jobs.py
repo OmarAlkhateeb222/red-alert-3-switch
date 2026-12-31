@@ -54,6 +54,23 @@ def fixtures():
             yield "827F6A50", (out, src, src+64), mem, ctx
         yield "821F9738", (dst, dst+4), mem, ctx
 
+        # The guarded integer lookup path must preserve the bucket, iterator,
+        # scratch stack and all register bits on both hits and misses.
+        buckets, chain, query = 0x40000, 0x41000, 0x42000
+        key = (0, 0x7fffffff, 0x80000000, 0xffffffff)[i % 4]
+        count = (1, 3, 16, 127)[i // 4]
+        struct.pack_into(">II", mem, state+4, buckets, count)
+        struct.pack_into(">I", mem, buckets+4*count, 0x43000)
+        for depth, hit in ((0, False), (1, True), (4, False), (32, True), (128, False)):
+            struct.pack_into(">I", mem, buckets+4*(key % count), chain if depth else 0)
+            for j in range(depth):
+                following = chain+16*(j+1) if j+1 < depth else 0
+                value = key if hit and not following else key ^ (1+j)
+                struct.pack_into(">I4xI", mem, chain+16*j, value, following)
+            struct.pack_into(">I", mem, query, key)
+            for name in ("821E31E8", "823005A0"):
+                yield name, (query if i & 1 else dst, state, query), mem, ctx
+
 
 def check_fp_boundaries(old, new):
     # Synthetic tables and inputs that exposed bit differences in an earlier

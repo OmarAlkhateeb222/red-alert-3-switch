@@ -10,6 +10,8 @@ REGISTER = r"\bctx\.([rv]\d+)\b"
 CONDITIONAL = re.compile(r"^([ \t]*if \((?:!?cr\d+\.(?:lt|gt|eq|so)|ctr\.u32 == 0)\)) return;$", re.M)
 OTHER_MACRO = re.compile(r"\bREX_(?!(?:FUNC_PROLOGUE|RAW_ADDR|(?:LOAD|STORE)_U(?:8|16|32|64))\b)")
 UNSAFE = re.compile(r"\bctx\b(?!\.(?:[rv]\d+|lr)\b)|\.f(?:32|64)\b|__builtin_trap|atomic|compare_exchange|asm")
+DIVISOR_GUARD = re.compile(
+    r"^\tif \(ctx\.(r\d+)\.s32 == 0 \|\| ctx\.\1\.u32 < 0u\) ppc_trap\(ctx, base, 0\);$", re.M)
 
 
 def lower(body):
@@ -19,15 +21,31 @@ def lower(body):
     # Keeping intermediates live across an FP mode change can affect denormals
     # and NaN payloads. Exclude all FP and control-register operations.
     if (body.count("ctx.") < 20 or "__imp__" in body or OTHER_MACRO.search(body)
-            or UNSAFE.search(body) or body.count("{") != body.count("}") + 1
+            or body.count("{") != body.count("}") + 1
             or not re.search(r"(?:\n[ \t]*return;|\n[ \t]*goto loc_[A-F0-9]+;)\Z", body)):
+        return body
+    # Several busy table lookups validate the divisor before the first loop.
+    # Keep the entire entry path and trap on the real context. Only cache the
+    # suffix when no branch can skip its initialization or repeat the trap.
+    after = None
+    if "ppc_trap" in body:
+        guard = DIVISOR_GUARD.search(body)
+        if not guard or body.count("ppc_trap") != 1:
+            return body
+        entry = body[:guard.start()]
+        prelude = entry.lstrip().removeprefix("{").replace("{};", ";")
+        if ("REX_FUNC_PROLOGUE();" not in entry or re.search(r"goto|loc_|return|[{}:]", prelude)
+                or UNSAFE.search(entry) or UNSAFE.search(body[guard.end():])):
+            return body
+        after = guard[0]
+    elif UNSAFE.search(body):
         return body
     # Conditional early exits need the same writeback as the final return.
     # An unrecognized exit or calls hidden in a different translation must
     # never leave a partially rewritten routine.
     expanded = CONDITIONAL.sub(r"\1 {\n\t\treturn;\n\t}", body)
     try:
-        return movie_simd.register_locals(expanded, REGISTER)
+        return movie_simd.register_locals(expanded, REGISTER, after=after)
     except ValueError:
         return body
 

@@ -4,11 +4,13 @@ from pathlib import Path
 import os
 import re
 import shutil
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 
 from switch_build import dkp, source
 from check_runtime import game_hooks, game_strings
+from code_layout import section_order
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--game-archive", type=Path, help="Precompiled ARM64 ReXGlue game archive or relocatable object")
@@ -61,6 +63,10 @@ with TemporaryDirectory(dir="out") as tmp:
                runtime, "-Wl,--start-group", *[p.resolve() for p in libraries],
                "-lnx", "-lstdc++", "-lm", "-lc", "-lgcc", "-Wl,--end-group",
                "-o", Path(tmp) / "link-check.elf"]
+    if args.game_archive:
+        order = Path(tmp) / "game-order.ld"
+        order.write_text(section_order(), encoding="ascii")
+        command.insert(1, "-Wl,--section-ordering-file=" + order.as_posix())
     link = subprocess.run(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           encoding="utf-8", errors="replace")
     Path("out/link-diagnostics.log").write_text(link.stdout, encoding="utf-8")
@@ -81,6 +87,10 @@ with TemporaryDirectory(dir="out") as tmp:
                          "See out/link-diagnostics.log for all errors.")
     if args.elf:
         built = Path(tmp) / "link-check.elf"
+        with built.open("rb") as stream:
+            header = stream.read(32)
+        if header[:6] != b"\x7fELF\x02\x01" or struct.unpack_from("<Q", header, 24)[0] != 0:
+            raise SystemExit("Expected a little-endian ELF64 image with the Switch entry at offset zero")
         subprocess.run(["aarch64-none-elf-size", built], check=True)
         pending = subprocess.check_output(["aarch64-none-elf-nm", "-u", built], text=True)
         if pending.strip():

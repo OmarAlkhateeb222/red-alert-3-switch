@@ -13,6 +13,7 @@ import movie_simd
 import mixer_locals
 import leaf_locals
 import block_locals
+import gameplay_cpu
 import code_layout
 import scene_perf
 import renderer_coverage
@@ -20,6 +21,37 @@ from shader import world_effects
 
 
 class PublicBuildTests(unittest.TestCase):
+    def test_forward_only_adjacent_stack_transfers(self):
+        for width in ("32", "64"):
+            src = "temp.u" + width
+            addr = "local_r1.u32 + -64"
+            write = f"\tREX_STORE_U{width}({addr}, {src});\n"
+            read = f"\tctx.r10.u64 = REX_LOAD_U{width}({addr});"
+            pair = write + "\t// stack transfer\n" + read
+            result = gameplay_cpu.forward_stack(pair)
+            self.assertTrue(result.startswith(write))
+            self.assertTrue(result.endswith(f"ctx.r10.u64 = {src};"))
+            for keep in (pair.replace("r1.", "r11."), pair.replace("LOAD_U", "MM_LOAD_U"),
+                         write + read.replace("-64", "-60"), write + read.replace(width+"(", "8("),
+                         write + "loc_00112233:\n" + read, write + "\tcall();\n" + read,
+                         write + "\ttemp.u64 = 0;\n" + read):
+                self.assertEqual(gameplay_cpu.forward_stack(keep), keep)
+
+    def test_gameplay_cpu_requires_matching_translation(self):
+        for name in gameplay_cpu.WORKERS:
+            with self.assertRaisesRegex(ValueError, "Unexpected gameplay worker"):
+                gameplay_cpu.lower(name, " {\n\treturn;")
+        with TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "Missing or duplicate"):
+            gameplay_cpu.prepare(Path(tmp), [], Path(tmp), {})
+
+    def test_gameplay_prefetch_uses_next_node_without_a_load(self):
+        from hashlib import sha256
+        body = " {\n\t// dcbt r11,r30\n\treturn;"
+        with patch.dict(gameplay_cpu.WORKERS, {"822551F8": sha256(body.encode()).hexdigest()}):
+            changed = gameplay_cpu.lower("822551F8", body)
+        self.assertIn("__builtin_prefetch(base + uint32_t(r30.u32 + 1137u), 0, 3)", changed)
+        self.assertNotIn("REX_LOAD", changed)
+
     def test_block_locals_synchronize_before_every_boundary(self):
         entry = " {\n\tREX_FUNC_PROLOGUE();\n"
         call = "\t__imp__sub_12345678(ctx, base);\n"

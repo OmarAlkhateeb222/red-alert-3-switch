@@ -4,6 +4,7 @@
 #include <cstring>
 #include <latch>
 #include <random>
+#include <thread>
 #include <vector>
 
 using ra3::gpu::ui::ParallelScan;
@@ -22,6 +23,34 @@ static bool rendezvous(const std::byte* a,const std::byte* b,size_t n) {
 int main() {
   using Reader=ParallelScan<equalSpan>;
   constexpr size_t minimum=Reader::minimum;
+  {
+    // Independent producers may contend for the helper. Each destination
+    // must be complete on return, including unaligned tails and guard bytes.
+    ra3::CopyWorker copier;
+    std::latch ready(3);
+    auto exercise=[&](unsigned seed) {
+      std::mt19937 rng(seed);
+      std::vector<std::byte> src(3*minimum+128),dst(src.size());
+      for (auto& b:src) b=std::byte(rng());
+      ready.arrive_and_wait();
+      for (unsigned i=0;i<150;++i) {
+        const auto n=i<3 ? minimum+i-1 : minimum+rng()%(2*minimum);
+        auto* from=src.data()+i%23;
+        auto* to=dst.data()+1+i%61;
+        to[-1]=to[n]=std::byte{91};
+        from[n-1]^=std::byte{1};
+        const bool assisted=copier.copy(to,from,n);
+        assert(n>=minimum || !assisted);
+        assert(equalSpan(to,from,n));
+        assert(to[-1]==std::byte{91} && to[n]==std::byte{91});
+      }
+    };
+    std::thread first(exercise,1),second(exercise,2);
+    exercise(3);
+    first.join();
+    second.join();
+    std::puts("PASS: 450 concurrent copy jobs, thresholds, tails and guard bytes.");
+  }
   std::vector<std::byte> x(4*minimum+128),y(x.size());
   auto* a=x.data()+1;
   auto* b=y.data()+7;

@@ -79,7 +79,7 @@ if len(screens)!=5:
 with TemporaryDirectory(dir="out") as temp:
     binary=Path(temp).resolve()/("screen.exe" if os.name=="nt" else "screen")
     subprocess.run([os.getenv("CXX","g++"),"-std=c++23","-O2","-Wall","-Wextra","-Werror",
-                    "-Ira3_nvk/src/gpu",*xenos_build.options(),"tests/screen_draw_test.cpp",
+                    "-pthread","-Ira3_nvk/src/gpu",*xenos_build.options(),"tests/screen_draw_test.cpp",
                     "-ffunction-sections","-fdata-sections","-Wl,--gc-sections","-o",binary],check=True)
     command=[binary]
     if args.effects:

@@ -447,6 +447,20 @@ int main(int argc,char** argv) {
     source[8001]=std::byte{7};
     assert(!check.matches(source,bytes,19));
   }
+  {
+    ui::TextureScan worker;
+    assert(worker.start());
+    ui::MaterialScan serial,parallel;
+    std::vector<std::byte> bytes(1024*1024),source(bytes);
+    for (unsigned frame=1;frame<=80;++frame) {
+      if (frame%9==0) source[(frame*53817)%source.size()]^=std::byte{1};
+      const auto hit=serial.matches(source,bytes,frame);
+      assert(parallel.matches(source,bytes,frame,&worker)==hit);
+      assert(serial.last==parallel.last && serial.stable==parallel.stable);
+      if (!hit) bytes=source;
+    }
+    assert(worker.stats.splitBytes && worker.stats.serialBytes);
+  }
 
   for (unsigned n:{1u,2u,3u,4u,7u,8u,9u,15u,16u,19u,606u,9867u,65535u}) {
     std::vector<std::byte> input(1+n*4);
@@ -1182,7 +1196,14 @@ int main(int argc,char** argv) {
     cube.size_2d.stack_depth=5; cube.base_address=addr>>12;
     ui::Atlas env{};
     assert(env.oceanCube(cube,read,batch,false) && batch.rgba.size()==128*128*6*2);
-    assert(env.oceanCube(cube,read,batch,true) && batch.rgba.empty());
+    ui::TextureScan worker;
+    assert(worker.start());
+    assert(env.oceanCube(cube,read,batch,true,&worker) && batch.rgba.empty());
+    const auto last=addr+128*128*6*8-1;
+    data[last]^=1;
+    assert(env.oceanCube(cube,read,batch,true,&worker) && batch.rgba.size()==128*128*6*2);
+    assert(!std::memcmp(batch.rgba.data(),data.data()+addr,128*128*6*8));
+    data[last]^=1;
     assert(!env.oceanCube(cube,[&](uint32_t a,size_t n){return read(a,n-1);},batch,true));
     cube.tiled=1;
     cube.endianness=xe::Endian::k8in16;

@@ -21,3 +21,7 @@ subprocess.run([os.environ.get("CXX", "g++"), "-std=c++23", "-O2", "-Wall", "-We
                 "-DRA3_DISPLAY_TEST", "-Ira3_nvk/switch/host/include/rex", "-Ira3_nvk/src/gpu", "tests/overlay_test.cpp",
                 "ra3_nvk/switch/host/ra3_menue.cpp", *libs, "-o", binary], check=True)
 subprocess.run([root / binary, sys.argv[1] if len(sys.argv) > 1 else font], check=True, timeout=30)
+scan = "out/parallel_scan_test" + (".exe" if os.name == "nt" else "")
+subprocess.run([os.environ.get("CXX", "g++"), "-std=c++23", "-O2", "-Wall", "-Wextra", "-Werror",
+                "-pthread", "-Ira3_nvk/src/gpu", "tests/parallel_scan_test.cpp", "-o", scan], check=True)
+subprocess.run([root / scan], check=True, timeout=30)

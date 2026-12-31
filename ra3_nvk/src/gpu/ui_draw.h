@@ -1,5 +1,6 @@
 #pragma once
 #include "framebuffer.h"
+#include "parallel_scan.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -328,6 +329,11 @@ inline bool equalBytes(const std::byte* a,const std::byte* b,size_t size) {
   return !size || !std::memcmp(a,b,size);
 }
 
+using TextureScan=ParallelScan<equalBytes>;
+inline bool compareTexture(TextureScan* worker,const std::byte* a,const std::byte* b,size_t bytes) {
+  return worker && bytes>=TextureScan::minimum ? worker->matches(a,b,bytes) : equalBytes(a,b,bytes);
+}
+
 // Large compressed world textures are expensive to scan in full each frame.
 // Require four consecutive matches, then check one quarter plus anchors.
 // An isolated edit away from the anchors is detected within four frames.
@@ -335,12 +341,13 @@ inline bool equalBytes(const std::byte* a,const std::byte* b,size_t size) {
 struct MaterialScan {
   uint32_t last=0;
   unsigned stable=0;
-  bool matches(std::span<const std::byte> now,std::span<const std::byte> previous,uint32_t frame) {
+  bool matches(std::span<const std::byte> now,std::span<const std::byte> previous,uint32_t frame,
+               TextureScan* worker=nullptr) {
     if (now.size()!=previous.size()) { *this={}; return false; }
     if (!frame || last+1!=frame || now.size()<65536) stable=0;
     last=frame;
     const auto same=[&](size_t offset,size_t length) {
-      return equalBytes(now.data()+offset,previous.data()+offset,length);
+      return compareTexture(worker,now.data()+offset,previous.data()+offset,length);
     };
     const auto n=now.size();
     if (stable<4) {
@@ -364,7 +371,7 @@ struct Atlas {
   // FXOceanCubeMap has six contiguous 128x128 FP16 faces. The
   // remaining levels live at a different address. Never treat them as faces.
   template<class Read>
-  bool oceanCube(Fetch tf,Read&& read,IndexedUpload& out,bool resident) {
+  bool oceanCube(Fetch tf,Read&& read,IndexedUpload& out,bool resident,TextureScan* worker=nullptr) {
     if (tf.type!=xe::FetchConstantType::kTexture || !tf.base_address ||
         tf.dimension!=xe::DataDimension::kCube || tf.size_2d.stack_depth!=5 || tf.stacked ||
         tf.size_2d.width!=127 || tf.size_2d.height!=127 || tf.pitch!=4 ||
@@ -375,7 +382,7 @@ struct Atlas {
     if (src.size()!=length) return false;
     out.rgba.clear();
     if (resident && bytes.size()==length && !std::memcmp(&tf,&descriptor,sizeof(tf)) &&
-        equalBytes(src.data(),bytes.data(),length)) return true;
+        compareTexture(worker,src.data(),bytes.data(),length)) return true;
     bytes.assign(src.begin(),src.end());
     descriptor=tf;
     out.rgba.resize(length/4);
@@ -397,7 +404,8 @@ struct Atlas {
   }
 
   template<class Read>
-  bool prepare(Fetch tf,Read&& read,IndexedUpload& out,bool resident,bool native=false,uint32_t worldFrame=0) {
+  bool prepare(Fetch tf,Read&& read,IndexedUpload& out,bool resident,bool native=false,uint32_t worldFrame=0,
+               TextureScan* worker=nullptr) {
     tf=atlasKey(tf);
     out.width=tf.size_2d.width+1;
     out.height=tf.size_2d.height+1;
@@ -408,7 +416,7 @@ struct Atlas {
       // Always check the entire source on a sampler change. Update the draw
       // descriptor even if we can keep the existing GPU image.
       const bool unchanged=!std::memcmp(&tf,&descriptor,sizeof(tf));
-      if (scan.matches(now,bytes,native && unchanged ? worldFrame : 0)) {
+      if (scan.matches(now,bytes,native && unchanged ? worldFrame : 0,worker)) {
         descriptor=tf;
         out.rgba.clear();
         return true;

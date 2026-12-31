@@ -130,7 +130,9 @@ bool DekoIndexedProcessor::SetupContext() {
   outlines={};
   pending.reset();
   opened=output.Open(programs,stream);
-  if (!opened) {
+  if (opened) {
+    std::fprintf(stderr,"[RA3 boot] texture worker=%u\n",unsigned(textureScan.start()));
+  } else {
     std::fprintf(stderr,"[RA3 boot] GPU context failed to open\n");
     stream.close();
     output.Close();
@@ -141,6 +143,7 @@ bool DekoIndexedProcessor::SetupContext() {
 void DekoIndexedProcessor::ShutdownContext() {
   if (!opened) return;
   opened=false;
+  textureScan.stop();
   if (!reports.pending.empty()) saveReports(reports);
   pending.reset();
   active_vertex_shader_=nullptr;
@@ -371,8 +374,8 @@ const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>
       const bool stableWorld=bc && material && !material->effect() && !material->water();
       const bool rebound=resident && !cube && ui::sameImage(tf,slot->source.descriptor) &&
                          std::memcmp(&tf,&slot->source.descriptor,sizeof(tf));
-      if (cube ? !slot->source.oceanCube(tf,read,src,resident)
-               : !slot->source.prepare(tf,read,src,resident,bc,stableWorld ? swaps+1 : 0)) return nullptr;
+      if (cube ? !slot->source.oceanCube(tf,read,src,resident,&textureScan)
+               : !slot->source.prepare(tf,read,src,resident,bc,stableWorld ? swaps+1 : 0,&textureScan)) return nullptr;
       samplerReuses+=rebound && src.rgba.empty();
     }
     if (!src.rgba.empty()) {
@@ -889,6 +892,11 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
     pacing.window={};
     lastTick=now;
     const auto f=register_file_->GetTextureFetch(0);
+    const auto& scans=textureScan.stats;
+    std::fprintf(stderr,"[RA3 parallel] swaps=%u assisted=%llu reclaimed=%llu splitKiB=%llu splitUs=%llu serialKiB=%llu serialUs=%llu\n",
+                 swaps,(unsigned long long)scans.assisted,(unsigned long long)scans.reclaimed,
+                 (unsigned long long)(scans.splitBytes/1024),(unsigned long long)scans.splitUs,
+                 (unsigned long long)(scans.serialBytes/1024),(unsigned long long)scans.serialUs);
     std::fprintf(stderr,"[RA3 flip] swaps=%u images=%u video=%u front=%08x %08x %08x %08x %08x %08x\n",
                  swaps,images,movies,f.dword_0,f.dword_1,f.dword_2,f.dword_3,f.dword_4,f.dword_5);
     std::fflush(stderr);

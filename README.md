@@ -52,6 +52,7 @@ Use the **packaged** `game/default.xex` from the local build. Replacing it with 
 | --- | --- |
 | Open the port settings | Hold **Minus + Plus** together for half a second |
 | Change a setting | **L/R** change tabs, the **D-pad** selects and adjusts, **B** closes the overlay |
+| Toggle Short shaders | Press **R** twice from the first tab. Since 0.26.20 this defaults to **On**. It skips an unused alpha test on eligible draws and keeps the same resolution. An explicit **Off** is respected. |
 | Compare combat performance | Open the overlay, press **R** twice from the first tab, then choose **Scene layers → No shadows**. Return to the default after testing. |
 | Fix a launch failure | Use full-memory mode, check the folder layout above and confirm that the private build finished successfully. |
 | Report a problem | Save relevant log excerpts from `/switch/ra3-first-boot/logs/rex/` before restarting. Follow the [reporting guide](CONTRIBUTING.md#reporting-a-bug). |

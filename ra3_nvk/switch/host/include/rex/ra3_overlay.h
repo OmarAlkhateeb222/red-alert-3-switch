@@ -11,7 +11,7 @@ enum Button : uint16_t {
 };
 struct Settings {
   bool handheld540 = false, tv1080 = false, fxaa = false;
-  bool shortShaders = false, fewerCopies = false, promptSave = true;
+  bool shortShaders = true, fewerCopies = false, promptSave = true;
   bool swapSticks = false, swapFaces = false;
   int opacity = 92;
   std::string language = "en", gameLanguage;

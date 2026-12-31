@@ -261,7 +261,16 @@ IndexedOutput::~IndexedOutput()=default;
 bool IndexedOutput::Open(const std::vector<ProgramPair>& programs,IndexedStream& stream) {
   if (ctx) return false;
   ctx=std::make_unique<Context>();
+  BeginFrame(0);
   return ctx->init(programs) && stream.open(ctx->device,ctx->queue);
+}
+
+void IndexedOutput::BeginFrame(uint32_t swaps) {
+  // Snapshot once per frame. The settings getter takes the overlay mutex.
+  const bool enabled=ra3_setting_short_shaders();
+  if (!swaps || shortShaders!=enabled)
+    std::fprintf(stderr,"[RA3 options] swaps=%u short_shaders=%u\n",swaps,unsigned(enabled));
+  shortShaders=enabled;
 }
 
 void IndexedOutput::Close() { ctx.reset(); }
@@ -287,7 +296,7 @@ bool IndexedOutput::Draw(IndexedStream& stream,uint32_t id,const rex::graphics::
   if (!state || !ctx->select(state->target)) return false;
   if (state->depth && !ctx->selectDepth(*state->depth)) return false;
   const auto& shaders=ctx->programs[id-1];
-  const bool fast=shaders.hasFast && ra3_setting_short_shaders() && !state->system[8];
+  const bool fast=shaders.hasFast && shortShaders && !state->system[8];
   if (!stream.submit(src,{shaders.vertex,fast ? shaders.fast : shaders.pixel,ctx->target,
                           state->target.width,state->target.height,state->system,state->raster,
                           state->depth ? &ctx->depth : nullptr})) {
@@ -501,7 +510,7 @@ bool IndexedOutput::DrawLayer(uint32_t id,const frame::State& state,const Indexe
     return ok;
   }
   const auto& p=ctx->programs[id-1];
-  const auto& pixel=p.hasFast && !state.system[8] && ra3_setting_short_shaders() ? p.fast : p.pixel;
+  const auto& pixel=p.hasFast && !state.system[8] && shortShaders ? p.fast : p.pixel;
   return submitted(ctx->batch.submit(src,{p.vertex,pixel,ctx->target,width,height,state.system,state.raster,uiDepth},
                            atlas,nullptr,uiClear,nullptr,{},{},pixelKey!=screen::bootPixel));
 }

@@ -886,6 +886,7 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
   }
   haveUi=haveWorld=false;
   ++swaps;
+  output.BeginFrame(swaps);
   sampleResources(presentedWorld);
   if ((swaps%60)==0 || swaps==1) {
     const uint64_t now=duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();

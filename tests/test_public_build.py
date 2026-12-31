@@ -17,10 +17,36 @@ import gameplay_cpu
 import code_layout
 import scene_perf
 import renderer_coverage
-from shader import world_effects
+from shader import schnell, world_effects
 
 
 class PublicBuildTests(unittest.TestCase):
+    def test_shader_change_after_swap(self):
+        def report(n):
+            return [f"[RA3 layers] frames={n} interval_ms=2500",
+                    f"[RA3 scene] frames={n} models={n} batches={n} shadow={n}",
+                    f"[RA3 perf] lights={n} infantry=0"]
+        legacy = report(60) + report(120)
+        self.assertNotIn("short_shaders", next(scene_perf.intervals(legacy))[2])
+        lines = ["[RA3 options] swaps=0 short_shaders=1", *report(60),
+                 "[RA3 options] swaps=120 short_shaders=0", *report(120), *report(180),
+                 "[RA3 options] swaps=181 short_shaders=1", *report(240), *report(300),
+                 "[RA3 options] swaps=311 short_shaders=0",
+                 "[RA3 options] swaps=319 short_shaders=1", *report(360)]
+        rows = list(scene_perf.intervals(lines))
+        self.assertEqual([d["short_shaders"] for _, _, d in rows], [1, 0, "mixed", 1, "mixed"])
+        self.assertEqual(sum(ms for _, ms, _ in rows), 12500)
+
+    def test_short_shader_keeps_scaling_and_material_discard(self):
+        start = ("void main() {\n  vec4 x = texfix(texture(s, uv), tex_scale[0].x);\n"
+                 "  if (x.w == 0.0) discard;\n")
+        test = ("  // Alpha test (RB_COLORCONTROL)\n  if (alpha.x > 0.5) {\n"
+                "    bool pass = x.w > alpha.z;\n    if (!pass) discard;\n  }\n")
+        end = "  out_color = x;\n}\n"
+        self.assertEqual(schnell.convert(start + test + end), start + end)
+        with self.assertRaises(SystemExit):
+            schnell.convert(start + test.replace("0.5", "0.25") + end)
+
     def test_resource_samples(self):
         missing = ["[RA3 gpu] swaps=60 samples=0 sum_permille=0 peak_permille=0 active=0",
                    "[RA3 gpu] swaps=120 samples=2 sum_permille=2001 peak_permille=1001",

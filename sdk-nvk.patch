@@ -2780,12 +2780,10 @@ diff -ruN b/src/ui/switch_apm.cpp n/src/ui/switch_apm.cpp
 diff -ruN b/src/ui/switch_perf.cpp n/src/ui/switch_perf.cpp
 --- b/src/ui/switch_perf.cpp	2026-10-30 07:11:50.000000000 +0000
 +++ n/src/ui/switch_perf.cpp	2026-12-25 19:37:52.613724522 +0000
-@@ -89,12 +89,15 @@
+@@ -89,12 +89,13 @@
  
  /* internal resolution published to the overlays. The game sets it when choosing the video mode. */
  std::atomic<uint32_t> g_resolucion{(1280u << 16) | 720u};
-+// Default: one short pause of one busy thread every 5 ms, about 1 % of a thread.
-+constexpr u64 kLightSampleIntervalNs = 5000000ULL;
  constexpr u64 kPassiveIntervalNs = 100000000ULL;  // 100 ms, without pausing threads
  // Next to the rexglue logs, in <NRO folder>/logs/rex/.
  std::string StackFlagPath() {
@@ -2796,7 +2794,7 @@ diff -ruN b/src/ui/switch_perf.cpp n/src/ui/switch_perf.cpp
  /*
   * Let the game start first. This only delays stack sampling and the first report, which read the
   * SD and pause threads. The console overlays (FPS and resolution) are published from second zero:
-@@ -224,6 +227,9 @@
+@@ -224,6 +225,9 @@
  std::atomic<bool> g_ab_activas{false};
  std::atomic<u32> g_skip_mask{0};
  
@@ -2806,7 +2804,7 @@ diff -ruN b/src/ui/switch_perf.cpp n/src/ui/switch_perf.cpp
  extern "C" void RexSwitchPerfToggleAb(void) {
    const bool nuevo = !g_ab_activas.load(std::memory_order_relaxed);
    g_ab_activas.store(nuevo, std::memory_order_relaxed);
-@@ -372,7 +378,7 @@
+@@ -372,7 +376,7 @@
    std::sort(order.begin(), order.end(),
              [](size_t a, size_t b) { return g_slots[a].cpu > g_slots[b].cpu; });
  
@@ -2815,23 +2813,7 @@ diff -ruN b/src/ui/switch_perf.cpp n/src/ui/switch_perf.cpp
    if (!f) {
      g_sample_count = 0;
      return;
-@@ -801,11 +807,11 @@
-     overlay.Paso(armGetSystemTick(), tick_freq, false);
-   }
- 
--  // Invasive sampling is only enabled explicitly, for diagnostics.
--  // The normal mode keeps FPS, CPU and counters, without stopping the game.
--  bool sample_stacks = false;
-+  // The light sampling always runs; the 1 ms one is only enabled explicitly, for diagnostics.
-+  constexpr bool sample_stacks = true;
-+  u64 sample_interval_ns = kLightSampleIntervalNs;
-   if (FILE* flag = std::fopen(StackFlagPath().c_str(), "r")) {
--    sample_stacks = true;
-+    sample_interval_ns = kSampleIntervalNs;
-     std::fclose(flag);
-   }
- 
-@@ -813,10 +819,10 @@
+@@ -813,6 +817,6 @@
    for (unsigned i = 0; i < kCounterCount; ++i) {
      counters_last[i] = g_counters[i].load(std::memory_order_relaxed);
    }
@@ -2839,21 +2821,7 @@ diff -ruN b/src/ui/switch_perf.cpp n/src/ui/switch_perf.cpp
 +  if (FILE* f = g_report_on.load() ? std::fopen(ReportPath().c_str(), "w") : nullptr) {
      std::fprintf(f, "imagen 0x%016" PRIx64 ", codigo hasta 0x%016" PRIx64 "\n\n", g_base,
                   g_text_hi);
--    std::fprintf(f, "Muestreo de pilas: %s\n", sample_stacks ? "activo (1 ms)" : "desactivado");
-+    std::fprintf(f, "Muestreo de pilas: %s\n", sample_interval_ns == kSampleIntervalNs ? "activo (1 ms)" : "activo (5 ms)");
-     std::fclose(f);
-   }
- 
-@@ -831,7 +837,7 @@
-   size_t rr = 0;
-   size_t mode_index = 0;
-   while (true) {
--    __real_svcSleepThread(sample_stacks ? kSampleIntervalNs : kPassiveIntervalNs);
-+    __real_svcSleepThread(sample_interval_ns);
- 
-     for (size_t tries = 0; sample_stacks && tries < kMaxThreads; ++tries) {
-       const size_t idx = rr;
-@@ -1038,6 +1044,11 @@
+@@ -1038,6 +1042,11 @@
    g_intervalo_swap.store(vblanks, std::memory_order_relaxed);
  }
  

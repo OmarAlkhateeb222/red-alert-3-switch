@@ -50,7 +50,7 @@ To compare two private ARM64 builds, install `unicorn` and `pyelftools` into you
 
 Use the same three arguments with `tests/check_leaf_jobs.py` to compare memory copies, table lookups, and floating-point edge cases. The script counts ARM64 instructions executed on its test inputs. Measure frame rate separately on hardware.
 
-Run `python tests/check_cpu_jobs.py OLD.elf NEW.elf` with a 0.26.17 or 0.26.18 baseline and the new executable. It compares registers, callbacks, memory, and floating-point mode on synthetic jobs. It checks the parallel copy helper's arguments against the previous build when both include the helper and simulates the copy. The desktop host test runs the real worker with three concurrent callers. The Switch log records the first assisted CPU copy and subsequent powers of two.
+Run `python tests/check_cpu_jobs.py OLD.elf NEW.elf` with the previous executable and the new build. It compares registers, callbacks, memory, and floating-point mode on synthetic jobs. It checks the parallel copy helper's arguments against the previous build when both include the helper and simulates the copy. Run `python tests/check_block_jobs.py OLD.elf NEW.elf` for allocation lists and callback loops. The desktop host test runs the real worker with three concurrent callers. The Switch log records the first assisted CPU copy and subsequent powers of two.
 
 With the same dependencies, run `python tests/check_equal_bytes.py NEW.elf` on an unstripped build. This checks the linked ARM64 texture and mesh comparison routine against synthetic buffers, including single-byte changes and reads next to unmapped pages.
 
@@ -59,6 +59,10 @@ The 0.26.1 and 0.26.2 local builds produced identical outputs on these jobs. The
 ## Measuring GPU load and memory
 
 On 0.26.19 or newer, copy `rex_stderr.log` before restarting. Run `python tests/scene_perf.py --resources PATH_TO_REX_STDERR_LOG`. Use `--segments` separately to measure gameplay FPS.
+
+From 0.26.20, `--segments` also groups gameplay by the Short shaders setting. The renderer checks the option once per frame. An options entry at swap N applies from the next frame. A 60-frame interval spanning a change is labeled mixed and contributes to the overall result. Compare the same save, camera, units and clocks.
+
+For normal play, 0.26.20 keeps FPS and resource counters active without pausing game threads to read their stacks. For detailed CPU diagnostics, create an empty `perfil_pilas.flag` in `/switch/ra3-first-boot/logs/rex/` before launching. This enables invasive stack sampling in `rex_perfil.log` and can affect timings. Remove the flag before benchmarking.
 
 During gameplay the renderer samples GPU load every seven swaps. An unsupported query disables sampling for that session. The mean and peak reflect valid samples only. A missing counter is reported as unavailable.
 

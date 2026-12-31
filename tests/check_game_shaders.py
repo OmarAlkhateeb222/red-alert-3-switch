@@ -17,6 +17,7 @@ import build_shaders as pipeline
 from disc_inputs import Disc, SECTOR, expected_image, inspect_image
 from effect_translation import loop_info, structured
 import game_shaders as game
+import schnell
 
 
 def reject(fn, *args):
@@ -145,10 +146,17 @@ def check_local(local, compiler, work, checker, startup):
     effects, programs = game.inventory(source)
     assert effects == json.loads((dumps/"effects.json").read_text())
     assert not json.loads((dumps/"summary.json").read_text())["failures"]
+    variants = 0
     for (stage, key), code in programs.items():
+        if stage == "frag":
+            full = (host/f"shader_{key}.frag.glsl").read_text()
+            fast = (host/f"shader_{key}.fast.frag.glsl").read_text()
+            assert fast == schnell.convert(full)
+            variants += 1
         folder = dumps/("vs_g" if stage=="vert" else "ps_n")
         words = (folder/f"shader_{key}.ucode.bin.{stage}").read_bytes()
         assert list(struct.iter_unpack("<I",words)) == list(struct.iter_unpack(">I",code))
+    print(f"PASS {variants} short shader variants match the alpha-test-only conversion.")
     subprocess.run([checker,dumps,rom],check=True,timeout=30)
     boot = effects["bootupscreen.fxo"]
     vs, = boot["vert"]

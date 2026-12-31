@@ -10,6 +10,7 @@ namespace ra3::gpu {
 class IndexedOutput {
   struct Context;
   std::unique_ptr<Context> ctx;
+  bool shortShaders=false;
   std::optional<frame::Target> Current() const;
   std::optional<frame::Target> CurrentDepth() const;
   bool ClearDepth(float value);
@@ -18,6 +19,7 @@ class IndexedOutput {
   IndexedOutput();
   ~IndexedOutput();
   bool Open(const std::vector<ProgramPair>& programs,IndexedStream& stream);
+  void BeginFrame(uint32_t swaps);
   void Close();
   bool Healthy() const;
   bool PresentMovie(screen::Frame& frame);

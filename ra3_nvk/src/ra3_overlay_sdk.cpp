@@ -14,7 +14,7 @@ REXCVAR_DEFINE_STRING(ra3_sprache, "", "RA3", "Game language on next launch");
 REXCVAR_DEFINE_BOOL(ra3_540p, false, "RA3", "Handheld 540p");
 REXCVAR_DEFINE_BOOL(ra3_1080p, false, "RA3", "Docked 1080p");
 REXCVAR_DEFINE_BOOL(ra3_fxaa, false, "RA3", "Filter the game before drawing the menu");
-REXCVAR_DEFINE_BOOL(ra3_short_shaders, false, "RA3", "Use the optimized shader variants");
+REXCVAR_DEFINE_BOOL(ra3_short_shaders, true, "RA3", "Use the optimized shader variants");
 REXCVAR_DEFINE_BOOL(ra3_swap_resolves, false, "RA3", "Reduce framebuffer copies");
 REXCVAR_DEFINE_BOOL(ra3_swap_sticks, false, "RA3", "Swap controller sticks");
 REXCVAR_DEFINE_BOOL(ra3_swap_faces, false, "RA3", "Swap face buttons");

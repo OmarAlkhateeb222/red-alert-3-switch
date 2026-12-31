@@ -17,7 +17,7 @@ from nro_check import validate
 
 NAME = "ra3-first-boot"
 TITLE = "Command & Conquer: Red Alert 3"
-VERSION = "0.26.19"
+VERSION = "0.26.20"
 PLAIN = "fef867d5f6c0f02188aa29df563aea952983a73d27478fb12c9b728baa003462"
 
 

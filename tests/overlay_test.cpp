@@ -107,6 +107,7 @@ int main(int argc, char** argv) {
     {ra3::FindLanguage("spanish"), ra3::DataState::kReady, {}, {}, nullptr}
   };
   assert(Init({}, data, save, argv[1]));
+  assert(ra3_setting_short_shaders() && !ra3_setting_swap_resolves());
   assert(!IsOpen() && !send(Start));
   int changed = 9;
   assert(!ra3_menu_picture(1280,720,&changed) && !changed);
@@ -135,7 +136,7 @@ int main(int argc, char** argv) {
   }
   tap(Down); tap(Right);  // skip incomplete German data
   tap(RB); tap(A); tap(Down); tap(A);
-  assert(ra3_setting_short_shaders() && ra3_setting_swap_resolves());
+  assert(!ra3_setting_short_shaders() && ra3_setting_swap_resolves());
   tap(Down); tap(Down);
   assert(CurrentScene()==SceneView::All);
   tap(Left); assert(CurrentScene()==SceneView::FullShadows);
@@ -165,6 +166,7 @@ int main(int argc, char** argv) {
     assert(chord==(LB|direction));
   }
   assert(Init(last,data,save,argv[1]));
+  assert(!ra3_setting_short_shaders() && ra3_setting_swap_resolves());
   assert(CurrentScene()==SceneView::All);
   assert(ra3_setting_handheld_540p() && ra3_setting_1080p() && ra3_setting_fxaa());
   Show(); tap(LB); tap(Down); tap(Down); tap(A);

@@ -23,6 +23,7 @@ WORKERS = {
     "821E31E8": "d54fb4bbd67bb675ccf41e5082147f9be9feb376dac31cdb20299fa3f46f0620",
     "823005A0": "62aef8dbb5dce040b316c7934d18ddae8fb9bdc0ec9ce34db7181a2e448f4c29",
     "821DC6F8": "b9a3f41def11e36be5c5f7f8890c2b78ae2c1d33b3b2d7ef15332d57d43eba8c",
+    "828D0DB0": "053cd1aa907604cdfc3d74ec815ad7b71b23bfe843c86dc409ba31d280129845",
 }
 
 # Effective read offsets in dcbt order. A hint must not read through a
@@ -203,6 +204,19 @@ def check_links(body):
 """ + body[last:]
 
 
+def terrain_locals(body):
+    # All paths start with scalar FP mode. No vector operation or guest
+    # call can change it before the branches join or take the fallback.
+    # Keep the entry check and every check at a callback return.
+    mode = "\tctx.fpscr.disableFlushMode();\n"
+    for label in ("822F7588", "822F76A8", "822F76E4", "822F78E4", "822F7930"):
+        at = body.index(mode, body.index(f"\nloc_{label}:"))
+        body = body[:at] + body[at+len(mode):]
+    # Keep all original conversions and arithmetic. The callback boundaries
+    # still commit and reload the entire live register set.
+    return movie_simd.register_locals(body, r"\bctx\.([rf]\d+)\b")
+
+
 def lower(name, body):
     if sha256(body.encode()).hexdigest() != WORKERS[name]:
         raise ValueError(f"Unexpected gameplay worker {name}")
@@ -221,7 +235,9 @@ def lower(name, body):
         return check_links(body)
     if name in ("821E31E8", "823005A0"):
         return probe_table(body)
-    if name in ("828798A8", "822F7540", "821F9738"):
+    if name == "822F7540":
+        return terrain_locals(body)
+    if name in ("828798A8", "828D0DB0", "821F9738"):
         # Keep integer scratch state local. Caching the vector registers
         # changed NaN sign and payload propagation in the constraint solver.
         # Leave all FP/vector state in place and flush before each call.

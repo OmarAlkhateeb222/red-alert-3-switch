@@ -126,18 +126,36 @@ def intervals(lines):
     mode = 0
     segment = 0
     separated = True
+    setting = window = None
     previous = current = None
     for line in lines:
-        match = re.search(r"\[RA3 (view|layers|scene|perf)\] (.*)", line)
+        match = re.search(r"\[RA3 (view|layers|scene|perf|options)\] (.*)", line)
         if not match:
             continue
         kind, data = match.groups()
         values = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)\b", data)}
-        if kind == "view":
+        if kind == "options":
+            # The snapshot taken after swap N applies to frame N+1. The
+            # closing report for N is printed just after the snapshot.
+            swap, value = values.get("swaps"), values.get("short_shaders")
+            if swap is None or value not in (0, 1):
+                setting = window = None
+            elif swap == 0:
+                setting = window = value
+                previous = current = None
+                separated = True
+            else:
+                if swap % 60 and setting != value:
+                    window = "mixed"
+                setting = value
+        elif kind == "view":
             mode = values.get("scene", 0)
             previous = current = None
         elif kind == "layers":
             current = {"ms": values.get("interval_ms", 0)}
+            if window is not None:
+                current["short_shaders"] = window
+            window = setting
             current.update((k, values[k]) for k in RENDER+DETAIL if k in values)
             if "frames" in values:
                 current["presented"] = values["frames"]
@@ -162,6 +180,8 @@ def intervals(lines):
                         segment += 1
                         separated = False
                     delta["segment"] = segment
+                    if "short_shaders" in current:
+                        delta["short_shaders"] = current["short_shaders"]
                     # 0.20.1+ reports these per window, unlike the draw counters.
                     if all(k in values for k in PACING):
                         delta.update((k, values[k]) for k in PACING)
@@ -184,6 +204,9 @@ def summarize(path, segments=False):
         for mode, ms, delta in intervals(lines):
             block = delta["segment"] if segments else 0
             groups[block, mode, "all"].append((ms, delta))
+            if segments and "short_shaders" in delta:
+                state = {0: "off", 1: "on", "mixed": "mixed"}[delta["short_shaders"]]
+                groups[block, mode, "short shaders " + state].append((ms, delta))
             if delta["infantry"]:
                 groups[block, mode, "infantry"].append((ms, delta))
             if delta.get("bolts"):

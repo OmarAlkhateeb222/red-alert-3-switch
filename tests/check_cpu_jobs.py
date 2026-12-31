@@ -10,6 +10,10 @@ from check_block_jobs import Gameplay, ROOT, VTABLE, POOL, TARGET, CALLBACK
 from check_movie_jobs import BASE, CTX, UC_ARM64_REG_LR, UC_ARM64_REG_PC
 from unicorn.arm64_const import UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_FPCR
 
+# The ARM64 build stores the host FPCR mirror at ctx.fpscr.csr.
+CSR = 332
+FLUSH = (1 << 24) | (1 << 19)
+
 
 class CPU(Gameplay):
     def __init__(self, elf, constants):
@@ -43,10 +47,16 @@ class CPU(Gameplay):
             cpu.mem_write(BASE + 0x7f000 - 128 + 80, bytes(4))
         if addr in self.direct:
             cpu.mem_write(CTX, struct.pack("<Q", self.returns.get(self.direct[addr], 0)))
+            if self.direct[addr] in ("821FF7B8", "822928B8") and self.returns.get("clobber_fp"):
+                # A callee can replace FP registers and leave vector flush mode
+                # enabled. Check the reload and scalar-mode restoration too.
+                cpu.mem_write(CTX + 352, struct.pack("<14d", *[k + 0.125 for k in range(14)]))
+                cpu.mem_write(CTX + CSR, struct.pack("<I", FLUSH))
+                cpu.reg_write(UC_ARM64_REG_FPCR, FLUSH)
 
     def execute_job(self, name, args, memory, ctx, returns):
         self.trace, self.requests, self.returns = [], [], returns
-        self.cpu.reg_write(UC_ARM64_REG_FPCR, 0)
+        self.cpu.reg_write(UC_ARM64_REG_FPCR, struct.unpack_from("<I", ctx, CSR)[0] & FLUSH)
         result = self.run(name, args, memory, 0, context=ctx, limit=5000000)
         return *result, self.trace, self.cpu.reg_read(UC_ARM64_REG_FPCR)
 
@@ -97,8 +107,29 @@ def lookup_fixtures():
         yield "821DC6F8", (ROOT, key_addr), bytes(buf), rng.randbytes(4096), {"indirect": value}, False
 
 
+def terrain_fixtures():
+    rng = Random(2620)
+    grid = 0x24000
+    memory = bytearray(rng.randbytes(0x80000))
+    struct.pack_into(">III", memory, grid + 36, 64, 64, 8)
+    struct.pack_into(">I", memory, grid + 68, POOL)
+    edges = [-0.0, 0.0, -7.25, 8.5, 52.875, 54.0, 1e5, -1e5, 1e-39, -1e-39,
+             float("inf"), -float("inf"), float("nan")]
+    for i in range(256):
+        ctx = bytearray(4096)
+        ctx[352:] = rng.randbytes(len(ctx)-352)
+        struct.pack_into("<I", ctx, CSR, FLUSH if i & 1 else 0)
+        coords = ((edges[i % len(edges)], edges[i // len(edges)]) if i < len(edges)**2
+                  else (rng.uniform(-6, 52), rng.uniform(-6, 52)))
+        struct.pack_into("<dd", ctx, 360, *coords)
+        struct.pack_into(">I", memory, ROOT + 20, grid if i % 23 else 0)
+        output = (0, 0x40000, POOL, 0x7f000 - 96)[i // 2 % 4]
+        yield "822F7540", (ROOT, 0, 0, output), bytes(memory), bytes(ctx), {"clobber_fp": 1}, False
+
+
 def fixtures():
     yield from lookup_fixtures()
+    yield from terrain_fixtures()
     rng = Random(2618)
     ctx = bytearray(4096)
     ctx[352:] = rng.randbytes(len(ctx)-352)

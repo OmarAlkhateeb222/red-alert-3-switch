@@ -48,15 +48,15 @@ class Gameplay(Runner):
 
 def fixtures():
     rng = Random(2616)
+    def word(offset, value):
+        struct.pack_into(">I", memory, offset, value)
+
     for count in (0, 1, 3, 16, 64, 127):
         for pattern in range(4):
             memory = bytearray(0x80000)
             context = bytearray(4096)
             context[48:104] = rng.randbytes(56)
             context[256:264] = rng.randbytes(8)
-
-            def word(offset, value):
-                struct.pack_into(">I", memory, offset, value)
 
             for offset in (0, 48, 156, 232):
                 word(VTABLE + offset, TARGET)
@@ -93,6 +93,25 @@ def fixtures():
                 word(POOL + 24, count + 1)
                 word(POOL + 128, TABLE)
             yield "828D0DB0", (ROOT, 1), bytes(memory), bytes(context), int(pattern != 0)
+
+    # Exhaust a block and follow empty successors after the allocator call.
+    # The final candidate can be empty or can still have space.
+    for depth in (0, 1, 3, 31, 127):
+        for available in ((False, True) if depth else (False,)):
+            memory = bytearray(0x80000)
+            word(ROOT, TABLE)
+            word(ROOT + 4, 1)
+            word(ROOT + 16, 8)
+            word(ROOT + 24, MASK)
+            word(TABLE + 4, POOL)
+            word(POOL + 12, 0x60000)
+            word(POOL + 24, 1)
+            for i in range(depth + 1):
+                node = POOL + 64*i
+                word(node, node + 64 if i < depth else 0)
+                if i and i == depth and available:
+                    word(node + 12, 0x60040)
+            yield "828D0DB0", (ROOT, 8), bytes(memory), rng.randbytes(4096), 1
 
 
 def check(before, after):

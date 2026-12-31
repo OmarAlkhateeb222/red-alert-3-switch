@@ -127,9 +127,29 @@ def terrain_fixtures():
         yield "822F7540", (ROOT, 0, 0, output), bytes(memory), bytes(ctx), {"clobber_fp": 1}, False
 
 
+def copy_boundaries():
+    rng = Random(2621)
+    mem = rng.randbytes(0x80000)
+    ctx = rng.randbytes(4096)
+    # Disjoint ranges, exact adjacency, overlaps, and the low heap boundary.
+    # The complete memory comparison checks gaps and bytes past the tail.
+    for n in (15, 16, 17, 31, 63, 126, 127, 128, 129, 143, 144, 255, 256, 257, 511, 896):
+        for src in (0xfffb, 0x10001, 0x10004, 0x10007):
+            for dst in (0x30000, 0x30018, src+n, src+n-1, src-3):
+                yield "8281C940", (dst, src, n), mem, ctx, {}, False
+    for offset in range(16):
+        for dst in (0xffc0, 0x10000, 0x30000):
+            yield "821D38B0", (dst + offset, 0x10000, 1152), mem, ctx, {}, False
+    large = rng.randbytes(0x200000)
+    for extra in (-128, 0, 1, 127):
+        for off in (1, 4):
+            yield "8281C940", (0x100000, 0x10000 + off, 0x40080 + extra), large, ctx, {}, extra >= 0
+
+
 def fixtures():
     yield from lookup_fixtures()
     yield from terrain_fixtures()
+    yield from copy_boundaries()
     rng = Random(2618)
     ctx = bytearray(4096)
     ctx[352:] = rng.randbytes(len(ctx)-352)

@@ -46,6 +46,65 @@ class Gameplay(Runner):
         return *state, self.trace
 
 
+class ChangingLists(Gameplay):
+    """Simulate a callback that edits the list being walked."""
+
+    def block(self, cpu, addr, size, user):
+        super().block(cpu, addr, size, user)
+        if addr != CALLBACK:
+            return
+        lr = struct.unpack_from("<Q", self.trace[-1][1], 256)[0]
+
+        def word(offset, value):
+            cpu.mem_write(BASE + offset, struct.pack(">I", value))
+
+        if len(self.trace) == 1:
+            # The current successor is already known. Its flags are not.
+            word(POOL + 308, 0)
+            cpu.mem_write(BASE + POOL + 512 + 316, b"\x08")
+            cpu.mem_write(BASE + POOL + 1024 + 316, b"\x00")
+            # Replace the mask, including non-boolean enabled values.
+            word(ROOT + 548, MASK + 128)
+            word(ROOT + 564, MASK + 128)
+            cpu.mem_write(BASE + MASK + 128, bytes([0, 255, 0, 2]))
+        if lr == 0x822370F8:
+            word(ROOT + 484, TABLE + 8)
+
+
+def check_mutation(before, after):
+    old, new = ChangingLists(before), ChangingLists(after)
+    for flags in (0, 4, 8):
+        memory = bytearray(0x80000)
+
+        def word(offset, value):
+            struct.pack_into(">I", memory, offset, value)
+
+        for offset in (0, 48, 156, 232):
+            word(VTABLE + offset, TARGET)
+        word(ROOT, VTABLE)
+        word(ROOT + 124, POOL)
+        for offset in (376, 380, 480):
+            word(ROOT + offset, TABLE)
+        word(ROOT + 484, TABLE + 16)
+        word(ROOT + 548, MASK)
+        word(ROOT + 564, MASK)
+        memory[ROOT + 316] = flags
+        memory[MASK] = 1
+        for i in range(4):
+            node = POOL + 512*i
+            word(TABLE + 4*i, node)
+            word(node, VTABLE)
+            word(node + 308, node + 512 if i < 3 else 0)
+            memory[node + 316] = 8 if i in (0, 2) else 0
+        for name, args, count in (("82236FB0", (ROOT,), 9 if flags == 4 else 5),
+                                  ("822C89F0", (ROOT, 0, ROOT), 2)):
+            job = name, args, bytes(memory), bytes(4096)
+            expected = old.execute(*job)
+            if len(expected[2]) != count or new.execute(*job) != expected:
+                raise ValueError(f"{name} callback mutation mismatch with flags {flags}")
+    print("PASS: 6 list and mask changes inside callbacks.")
+
+
 def fixtures():
     rng = Random(2616)
     def word(offset, value):
@@ -132,6 +191,7 @@ def check(before, after):
         print(f"{name}: {totals[name]} jobs, {previous[name]} -> {current[name]} instructions")
     print(f"PASS: {sum(totals.values())} jobs with identical registers, memory and calls.")
     print(f"ARM64 instructions: {sum(previous.values())} -> {sum(current.values())}")
+    check_mutation(before, after)
 
 
 if __name__ == "__main__":

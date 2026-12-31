@@ -22,6 +22,9 @@ class DekoIndexedProcessor final : public IndexedDrawProcessor {
   world::MeshCache meshes;
   ui::IndexCache indices;
   ui::TextureScan textureScan;
+  uint32_t gpuControl=0,loadSum=0,loadPeak=0,loadSamples=0;
+  bool monitorGpu=false;
+  void sampleResources(bool world);
   uint32_t indexHits=0,indexMisses=0;
   uint64_t indexBytes=0;
   screen::IntroTiming intro;

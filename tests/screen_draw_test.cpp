@@ -269,6 +269,61 @@ int main(int argc,char** argv) {
       assert(bool(small.size)==(i==16));
     }
     std::puts("PASS: retired image inventory, size matching, ownership and allocation limits.");
+    pool.clear();
+    assert(pool.storageBytes()==0);
+    Block image{std::make_unique<unsigned>(65536)};
+    auto* original=image.size.get();
+    Block retained;
+    unsigned holds=0,drains=0;
+    bool current=false,canHold=true,canDrain=false;
+    auto hold=[&](Block& block,bool recording) {
+      assert(recording==current);
+      ++holds;
+      if (!canHold) return false;
+      retained=std::move(block);
+      return true;
+    };
+    auto drain=[&](bool recording) {
+      assert(recording==current);
+      ++drains;
+      return canDrain;
+    };
+    for (bool recording:{true,false}) {
+      current=recording;
+      assert(pool.retire(image,current,!current,hold,drain));
+      assert(!image.size && retained.size.get()==original && !pool.take(65536).size);
+      image=std::move(retained);
+    }
+    assert(holds==2 && !drains);
+    canHold=false;
+    assert(!pool.retire(image,false,true,hold,drain));
+    assert(image.size.get()==original && !pool.storageBytes());
+    canDrain=true;
+    assert(pool.retire(image,false,true,hold,drain));
+    assert(!image.size && pool.storageBytes()==65536 && !pool.take(32768).size);
+    image=pool.take(65536);
+    for (unsigned i=0;i<10000;++i) {
+      assert(pool.retire(image,false,false,hold,drain));
+      image=pool.take(65536);
+      assert(image.size.get()==original && pool.storageBytes()==0);
+    }
+    assert(drains==2 && holds==4);
+    for (unsigned i=1;i<=16;++i) {
+      Block menu{std::make_unique<unsigned>(4096*i)};
+      pool.release(menu);
+    }
+    Block map{std::make_unique<unsigned>(256*1024)};
+    assert(pool.retire(map,false,false,hold,drain));
+    assert(!map.size && !pool.take(4096).size && pool.take(8192).size);
+    auto fromPool=pool.take(256*1024);
+    assert(fromPool.size && *fromPool.size==256*1024);
+    Block large{std::make_unique<unsigned>(4*1024*1024)};
+    assert(pool.retire(large,false,false,hold,drain));
+    assert(!large.size && pool.storageBytes()==4*1024*1024);
+    Block oversized{std::make_unique<unsigned>(4*1024*1024+4096)};
+    assert(pool.retire(oversized,false,false,hold,drain));
+    assert(oversized.size && pool.take(4*1024*1024).size && !pool.storageBytes());
+    std::puts("PASS: live image retention, failed fence, exact reuse and 10000 idle replacements.");
   }
   {
     Inset inset;

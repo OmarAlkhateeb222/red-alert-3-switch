@@ -20,6 +20,9 @@ WORKERS = {
     "821F9738": "74432a560bc4b83713b952dc5a090b96c5ac5fa1cb31fb8b9bd08b3ba840b711",
     "8281C940": "23436fdb1a7fa6cbcc53b62130b71eababd8816c77b90a3489c1d41ecc8ffd5c",
     "821D38B0": "15972168216bcd64183fcfd3a9f08d8ea48aecd8bbd8dc7f3a7f9315de54628b",
+    "821E31E8": "d54fb4bbd67bb675ccf41e5082147f9be9feb376dac31cdb20299fa3f46f0620",
+    "823005A0": "62aef8dbb5dce040b316c7934d18ddae8fb9bdc0ec9ce34db7181a2e448f4c29",
+    "821DC6F8": "b9a3f41def11e36be5c5f7f8890c2b78ae2c1d33b3b2d7ef15332d57d43eba8c",
 }
 
 # Effective read offsets in dcbt order. A hint must not read through a
@@ -28,7 +31,9 @@ PREFETCH = {
     "8228E770": [("r30", 0), ("r30", 128)],
     "822551F8": [("r30", 1137)],
     "8225D950": [("r25", 256), ("r25", 384)],
-    "822C89F0": [("r26", 256)],
+    # Prefetch the actual next link. A 256-byte offset can land one
+    # cache line short when the object doesn't start on a line boundary.
+    "822C89F0": [("r26", 308)],
     "828798A8": [("r29", i) for i in (0, 128, 256, 384)] + [("ctx.r11", i) for i in (512, 640)],
 }
 
@@ -144,6 +149,60 @@ def list_scratch(body):
             "\nloc_822C8C88:\n\tctx.r11.u64 = 0;\n\tgoto loc_822C8CC4;")
 
 
+def probe_table(body):
+    # Both translations use the same 32-bit key equality test. Keep their
+    # original setup, including the divisor trap and the ABI-visible loads.
+    # Compare in memory byte order, converting only the final visited key.
+    # Empty buckets must leave r6 (including its high half) untouched.
+    prefix = body[:body.index("\n\tauto local_r1 = ctx.r1;")]
+    return prefix + """
+    const uint32_t key = ctx.r11.u32, count = ctx.r9.u32;
+    const uint32_t offset = (count ? key % count : key) << 2;
+    const uint64_t bucket = ctx.r8.u64 + offset;
+    uint32_t node = REX_LOAD_U32(uint32_t(bucket));
+    if (node) {
+        const uint32_t target = __builtin_bswap32(key);
+        uint32_t raw;
+        do {
+            raw = __builtin_bswap32(REX_LOAD_U32(node));
+            if (raw == target) break;
+            node = REX_LOAD_U32(node + 8u);
+        } while (node);
+        ctx.r6.u64 = __builtin_bswap32(raw);
+    }
+    // Preserve both stack stores and their order even if the output overlaps
+    // the stack, query or sentinel. Forward the two words to the caller.
+    const uint32_t slot = node ? uint32_t(bucket) : ctx.r8.u32 + (count << 2);
+    const uint32_t sp = ctx.r1.u32, out = ctx.r3.u32;
+    if (node) {
+        REX_STORE_U32(sp - 16u, node);
+        REX_STORE_U32(sp - 12u, slot);
+    } else {
+        REX_STORE_U32(sp - 12u, slot);
+        node = REX_LOAD_U32(slot);
+        REX_STORE_U32(sp - 16u, node);
+    }
+    REX_STORE_U32(out, node);
+    REX_STORE_U32(out + 4u, slot);
+    ctx.r7.u64 = bucket;
+    ctx.r10.u64 = slot;
+    ctx.r11.u64 = node;
+    return;"""
+
+
+def check_links(body):
+    # No calls or stores between these two null checks. Their only
+    # observable r10 result is zero on either early exit. The next load
+    # overwrites it on success. Preserve short-circuiting and load order.
+    first = body.index("\t// lwz r10,12(r11)")
+    last = body.index("\t// lwz r10,8(r11)", first)
+    return body[:first] + """\tif (!REX_LOAD_U32(ctx.r11.u32 + 12) || !REX_LOAD_U32(r29.u32)) {
+        ctx.r10.u64 = 0;
+        goto loc_821DC828;
+    }
+""" + body[last:]
+
+
 def lower(name, body):
     if sha256(body.encode()).hexdigest() != WORKERS[name]:
         raise ValueError(f"Unexpected gameplay worker {name}")
@@ -158,6 +217,10 @@ def lower(name, body):
             raise ValueError("Unexpected number of cache hints")
     if name == "822C89F0":
         return list_scratch(body)
+    if name == "821DC6F8":
+        return check_links(body)
+    if name in ("821E31E8", "823005A0"):
+        return probe_table(body)
     if name in ("828798A8", "822F7540", "821F9738"):
         # Keep integer scratch state local. Caching the vector registers
         # changed NaN sign and payload propagation in the constraint solver.

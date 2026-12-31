@@ -47,6 +47,7 @@ class IndexedOutput {
   uint32_t KeptImages() const;
   uint32_t ReusedStates() const;
   uint32_t ReusedImages() const;
+  size_t StorageBytes() const;
   uint32_t ReusedLayouts() const;
   uint32_t ReusedSystems() const;
   bool CacheIndices() const;

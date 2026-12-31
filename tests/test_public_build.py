@@ -21,6 +21,20 @@ from shader import world_effects
 
 
 class PublicBuildTests(unittest.TestCase):
+    def test_resource_samples(self):
+        missing = ["[RA3 gpu] swaps=60 samples=0 sum_permille=0 peak_permille=0 active=0",
+                   "[RA3 gpu] swaps=120 samples=2 sum_permille=2001 peak_permille=1001",
+                   "[RA3 memory] swaps=240 heap_kib=90 arena_kib="]
+        self.assertEqual(scene_perf.resources(missing), ["GPU load unavailable"])
+        rows = missing + ["[RA3 gpu] swaps=180 samples=1 sum_permille=0 peak_permille=0 active=1",
+                          "[RA3 gpu] swaps=240 samples=3 sum_permille=2000 peak_permille=930 active=1",
+                          "[RA3 memory] swaps=240 heap_kib=4096 arena_kib=5120 limit_kib=8192 "
+                          "graphics_kib=3072 texture_kib=1024"]
+        self.assertEqual(scene_perf.resources(rows), [
+            "GPU load mean 50.0%, peak 93.0% (4 samples)",
+            "Renderer blocks peak 3.0 MiB, active texture blocks peak 1.0 MiB",
+            "Heap used peak 4.0 MiB", "Estimated unused heap minimum 4.0 MiB"])
+
     def test_forward_only_adjacent_stack_transfers(self):
         for width in ("32", "64"):
             src = "temp.u" + width

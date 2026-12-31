@@ -6,6 +6,13 @@
 #include <string>
 
 namespace ra3::gpu {
+// Count each owned GPU allocation once, regardless of the number of views
+// or GPU addresses that refer to it. Driver-private memory is excluded.
+template<class... Blocks>
+size_t blockBytes(Blocks&... blocks) {
+  return (size_t{0} + ... + (blocks ? blocks.getSize() : 0));
+}
+
 // One UAM program in a code allocation kept alive for the duration of GPU use.
 // The DKSH file uses program kind 0 for vertex and 1 for fragment.
 struct Program {

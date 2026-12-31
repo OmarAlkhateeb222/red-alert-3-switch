@@ -25,6 +25,43 @@ COUNTER_GROUPS = (RENDER, DETAIL, EFFECTS, SCENERY, MESH, RESIDENT, MAPS, MOTION
                   TRANSFERS, GEOMETRY, GRID)
 
 
+def resources(lines):
+    """Summarize valid world samples. Older logs lack these measurements."""
+    samples = load = peak = 0
+    heaps, graphics, textures, remaining = [], [], [], []
+    for line in lines:
+        row = re.search(r"\[RA3 (gpu|memory)\] (.*)", line)
+        if not row:
+            continue
+        v = {k: int(n) for k, n in re.findall(r"(\w+)=(\d+)\b", row[2])}
+        if row[1] == "gpu":
+            n, total, high = (v.get(k, -1) for k in ("samples", "sum_permille", "peak_permille"))
+            if 0 < n <= 9 and 0 <= high <= 1000 and high <= total <= high*n:
+                samples += n
+                load += total
+                peak = max(peak, high)
+        else:
+            used, arena, limit, gpu, tex = (v.get(k, -1) for k in
+                ("heap_kib", "arena_kib", "limit_kib", "graphics_kib", "texture_kib"))
+            if 0 <= tex <= gpu:
+                graphics.append(gpu)
+                textures.append(tex)
+            if 0 < used <= arena:
+                heaps.append(used)
+                if arena <= limit:
+                    remaining.append(limit-used)
+    result = [f"GPU load mean {load/samples/10:.1f}%, peak {peak/10:.1f}% ({samples} samples)"
+              if samples else "GPU load unavailable"]
+    if graphics:
+        result.append(f"Renderer blocks peak {max(graphics)/1024:.1f} MiB, "
+                      f"active texture blocks peak {max(textures)/1024:.1f} MiB")
+    if heaps:
+        result.append(f"Heap used peak {max(heaps)/1024:.1f} MiB")
+    if remaining:
+        result.append(f"Estimated unused heap minimum {min(remaining)/1024:.1f} MiB")
+    return result
+
+
 def ui_windows(lines):
     """Report UI-only intervals without guessing which menu or loading page was visible."""
     previous = current = None
@@ -188,6 +225,7 @@ def summarize(path, segments=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--resources", action="store_true", help="GPU load and memory samples from rex_stderr.log")
     mode.add_argument("--movies", action="store_true", help="Report full-screen movie cadence only (0.25.0+)")
     mode.add_argument("--ui", action="store_true", help="List complete UI-only intervals including loading pages")
     parser.add_argument("--segments", action="store_true",
@@ -195,7 +233,10 @@ if __name__ == "__main__":
     parser.add_argument("logs", type=Path, nargs="+")
     args = parser.parse_args()
     for log in args.logs:
-        if args.ui:
+        if args.resources:
+            with log.open(encoding="utf-8", errors="replace") as lines:
+                print(log, *resources(lines), sep="\n  ")
+        elif args.ui:
             print(log, "UI-only intervals")
             with log.open(encoding="utf-8", errors="replace") as lines:
                 for frame, ms, draws in ui_windows(lines):

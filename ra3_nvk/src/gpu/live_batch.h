@@ -182,6 +182,10 @@ class LiveBatch {
   uint32_t keptCount() const { return heldImages; }
   uint32_t reuseCount() const { return reusedStates; }
   uint32_t imageReuses() const { return reusedImages; }
+  size_t storageBytes() {
+    return blockBytes(commands,data,meshStorage,indexStorage,gridStorage,spareCommands,spareData)
+           +recorded.bytes+submitted.bytes+spareImages.storageBytes();
+  }
   uint32_t layoutReuses() const { return reusedLayouts; }
   uint32_t systemReuses() const { return reusedSystems; }
   bool cacheIndices() const { return !triedIndexStorage || bool(indexStorage); }
@@ -194,13 +198,13 @@ class LiveBatch {
   }
   bool retireTexture(LiveTexture& tex) {
     if (!tex.storage) return true;
-    if (tex.lastBatch==submissions) {
-      if (!draws || !recorded.keep(tex.storage)) return flush();
-    } else if (pending && tex.lastBatch+1==submissions) {
-      if (!submitted.keep(tex.storage)) return retire();
-    } else return true;
-    ++heldImages;
-    return true;
+    return spareImages.retire(tex.storage,tex.lastBatch==submissions,pending && tex.lastBatch+1==submissions,
+      [&](auto& image,bool current) {
+        if ((current && !draws) || !(current ? recorded : submitted).keep(image)) return false;
+        ++heldImages;
+        return true;
+      },
+      [&](bool current) { return current ? flush() : retire(); });
   }
   // Only one list may be in flight. The next submit retires its fence before
   // the arena, mesh slices, display list or retained textures can be recycled.

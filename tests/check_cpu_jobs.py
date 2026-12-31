@@ -6,7 +6,7 @@ from random import Random
 import struct
 import subprocess
 
-from check_block_jobs import Gameplay, ROOT, VTABLE, POOL, TARGET
+from check_block_jobs import Gameplay, ROOT, VTABLE, POOL, TARGET, CALLBACK
 from check_movie_jobs import BASE, CTX, UC_ARM64_REG_LR, UC_ARM64_REG_PC
 from unicorn.arm64_const import UC_ARM64_REG_X0, UC_ARM64_REG_X1, UC_ARM64_REG_X2, UC_ARM64_REG_FPCR
 
@@ -18,7 +18,8 @@ class CPU(Gameplay):
         self.cpu.mem_map(BASE + 0x82000000, len(constants))
         self.cpu.mem_write(BASE + 0x82000000, constants)
         self.direct.update({self.pc[k]: k for k in (
-            "821FF7B8", "822928B8", "82238D98", "827F1D00", "822347B0", "822BFB00")})
+            "821FF7B8", "822928B8", "82238D98", "827F1D00", "822347B0", "822BFB00",
+            "8222A210", "821DA1D0")})
         symbols = subprocess.check_output(["aarch64-none-elf-nm", "-g", elf], text=True)
         self.copy = next((int(s.split()[0], 16) for s in symbols.splitlines()
                           if s.endswith(" T Ra3CopyBlocks")), None)
@@ -35,6 +36,11 @@ class CPU(Gameplay):
             cpu.reg_write(UC_ARM64_REG_PC, cpu.reg_read(UC_ARM64_REG_LR))
             return
         super().block(cpu, addr, size, user)
+        if addr == CALLBACK and "indirect" in self.returns:
+            cpu.mem_write(CTX, struct.pack("<Q", self.returns["indirect"]))
+        if addr in self.direct and self.direct[addr] == "821DA1D0":
+            # Simulate advancing past the final item in this synthetic list.
+            cpu.mem_write(BASE + 0x7f000 - 128 + 80, bytes(4))
         if addr in self.direct:
             cpu.mem_write(CTX, struct.pack("<Q", self.returns.get(self.direct[addr], 0)))
 
@@ -45,7 +51,54 @@ class CPU(Gameplay):
         return *result, self.trace, self.cpu.reg_read(UC_ARM64_REG_FPCR)
 
 
+def lookup_fixtures():
+    rng = Random(2619)
+    state, buckets, key_addr, chain = ROOT, 0x20000, 0x40000, POOL
+    stack = 0x7f000 - 16
+    memory = rng.randbytes(0x80000)
+    for i in range(96):
+        buf = bytearray(memory)
+        ctx = rng.randbytes(4096)
+        count = (1, 7, 128, 511)[i % 4]
+        key = (0, 0xffffffff, 0x80000000, rng.getrandbits(32))[i // 4 % 4]
+        depth = (0, 1, 6, 63, 3, 17)[i // 16]
+        table = buckets if i % 5 else stack + 4 - 4*count
+        struct.pack_into(">II", buf, state+4, table, count)
+        struct.pack_into(">I", buf, table+4*count, rng.getrandbits(32))
+        struct.pack_into(">I", buf, table+4*(key % count), chain if depth else 0)
+        struct.pack_into(">I", buf, key_addr, key)
+        for j in range(depth):
+            value = key if j+1 == depth and i % 3 else key ^ (j+1)
+            struct.pack_into(">I4xI", buf, chain+16*j, value, chain+16*(j+1) if j+1 < depth else 0)
+        dest = (key_addr, buckets, chain, stack-4, stack, stack+4, 0x30000)[i % 7]
+        for name in ("821E31E8", "823005A0"):
+            yield name, (dest, state, key_addr), bytes(buf), ctx, {}, False
+
+    # Null pointers, disabled records, direct matches, and advancing a list.
+    obj, links, record, value = buckets, 0x22000, 0x28000, 0x30000
+    for i in range(64):
+        buf = bytearray(memory)
+        branch = i % 8
+        def word(offset, data):
+            struct.pack_into(">I", buf, offset, data)
+        word(ROOT, obj if branch else 0)
+        word(obj+12, links if branch != 1 else 0)
+        word(key_addr, 0 if branch == 2 else 43)
+        word(obj+8, 2 if branch == 3 else (0 if i < 32 else 3))
+        word(links+12, record if branch in (4, 5) else 0)
+        word(links+20, POOL if branch in (6, 7) else 0)
+        word(POOL+12, record)
+        word(POOL+148, VTABLE)
+        word(POOL+152, i // 8)
+        word(record, VTABLE)
+        word(VTABLE, TARGET)
+        word(VTABLE+12, TARGET)
+        word(value, 43 if branch in (4, 6) else 77)
+        yield "821DC6F8", (ROOT, key_addr), bytes(buf), rng.randbytes(4096), {"indirect": value}, False
+
+
 def fixtures():
+    yield from lookup_fixtures()
     rng = Random(2618)
     ctx = bytearray(4096)
     ctx[352:] = rng.randbytes(len(ctx)-352)
@@ -150,6 +203,8 @@ def check(before, after):
                 raise ValueError(f"{name} {args} job {cases[name]} differs in {label}")
         if len(new.requests) != int(parallel):
             raise ValueError(f"Wrong worker choice for {name} {args}")
+        if old.copy is not None and old.requests != new.requests:
+            raise ValueError(f"Copy worker arguments changed for {name} {args}")
         direct.update(n for n, _ in new.trace if n != "indirect")
         cases[name] += 1
         if not parallel:  # Never count an intercepted memcpy as zero instructions.

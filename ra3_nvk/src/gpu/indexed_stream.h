@@ -35,6 +35,7 @@ class IndexedStream {
   }
 
  public:
+  size_t storageBytes() { return blockBytes(commands,data,texture); }
   bool open(dk::Device d,dk::Queue q) {
     if (!d || !q || cmd) return false;
     device=d;

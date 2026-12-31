@@ -339,6 +339,24 @@ uint32_t IndexedOutput::Splits() const { return ctx ? ctx->batch.splitCount() : 
 uint32_t IndexedOutput::KeptImages() const { return ctx ? ctx->batch.keptCount() : 0; }
 uint32_t IndexedOutput::ReusedStates() const { return ctx ? ctx->batch.reuseCount() : 0; }
 uint32_t IndexedOutput::ReusedImages() const { return ctx ? ctx->batch.imageReuses() : 0; }
+size_t IndexedOutput::StorageBytes() const {
+  if (!ctx) return 0;
+  auto& c=*ctx;
+  size_t total=c.batch.storageBytes()+c.presentation.storageBytes()+
+    blockBytes(c.commands,c.displays,c.render,c.depthStorage,c.readback,c.upload,
+               c.sceneStorage,c.floorStorage,c.mirrorStorage,c.mirrorZStorage,c.wakeStorage,c.clipStorage,
+               c.scenery.storage,c.scenery.depthStorage,c.moving.storage,c.moving.depthStorage,
+               c.solidShadow.code,c.waterDetail.code,c.waterCoast.code,c.waterSky.code,c.insetPixel.code,
+               c.gammaPixel.code,c.clipPixel.code,c.outlineVertex.code,c.outlinePixel.code);
+  for (auto& item:c.worldShaders) total+=blockBytes(item.second.vertex.code);
+  for (auto& item:c.effectShaders) total+=blockBytes(item.second.code);
+  for (auto& pixel:c.worldPixels) total+=blockBytes(pixel.code);
+  for (size_t i=0;i<c.count;++i) {
+    auto& p=c.programs[i];
+    total+=blockBytes(p.vertex.code,p.pixel.code,p.fast.code);
+  }
+  return total;
+}
 uint32_t IndexedOutput::ReusedLayouts() const { return ctx ? ctx->batch.layoutReuses() : 0; }
 uint32_t IndexedOutput::ReusedSystems() const { return ctx ? ctx->batch.systemReuses() : 0; }
 bool IndexedOutput::CacheIndices() const { return ctx && ctx->batch.cacheIndices(); }

@@ -1,8 +1,14 @@
 #include "deko3d_backend.h"
 #include <cstdio>
 #include <chrono>
+#include <malloc.h>
+#include <switch.h>
 
 extern "C" const char* RexSwitchLogDir(void);
+extern "C" {
+extern char* fake_heap_start;
+extern char* fake_heap_end;
+}
 
 namespace ra3::gpu {
 static_assert(!std::is_abstract_v<DekoIndexedProcessor>);
@@ -131,6 +137,9 @@ bool DekoIndexedProcessor::SetupContext() {
   pending.reset();
   opened=output.Open(programs,stream);
   if (opened) {
+    // Deko owns the nv service. Borrow it only while the device is alive.
+    loadSum=loadPeak=loadSamples=0;
+    monitorGpu=R_SUCCEEDED(nvOpen(&gpuControl,"/dev/nvhost-ctrl-gpu"));
     std::fprintf(stderr,"[RA3 boot] texture worker=%u\n",unsigned(textureScan.start()));
   } else {
     std::fprintf(stderr,"[RA3 boot] GPU context failed to open\n");
@@ -143,6 +152,10 @@ bool DekoIndexedProcessor::SetupContext() {
 void DekoIndexedProcessor::ShutdownContext() {
   if (!opened) return;
   opened=false;
+  if (monitorGpu) {
+    nvClose(gpuControl);
+    monitorGpu=false;
+  }
   textureScan.stop();
   if (!reports.pending.empty()) saveReports(reports);
   pending.reset();
@@ -172,6 +185,41 @@ void DekoIndexedProcessor::compositeOutlines() {
   }
   fogReady=false;
   outlines={};
+}
+
+void DekoIndexedProcessor::sampleResources(bool world) {
+  // Offset the samples from the 60-swap log and the periodic lighting pass.
+  // A failed read disables the probe. No GPU waits, clock changes or retries.
+  if (world && monitorGpu && swaps%7==3) {
+    constexpr uint32_t getLoad=0x80044715;  // NVGPU_GPU_IOCTL_PMU_GET_GPU_LOAD, per mille
+    uint32_t load=0;
+    if (R_SUCCEEDED(nvIoctl(gpuControl,getLoad,&load)) && load<=1000) {
+      loadSum+=load;
+      loadPeak=std::max(loadPeak,load);
+      ++loadSamples;
+    } else {
+      nvClose(gpuControl);
+      monitorGpu=false;
+    }
+  }
+  if (swaps%60) return;
+  if (world || loadSamples)
+    std::fprintf(stderr,"[RA3 gpu] swaps=%u samples=%u sum_permille=%u peak_permille=%u active=%u\n",
+                 swaps,loadSamples,loadSum,loadPeak,unsigned(monitorGpu));
+  loadSum=loadPeak=loadSamples=0;
+  if (!world || swaps%240) return;
+  size_t textures=blockBytes(shroud.storage);
+  for (auto& t:atlases) textures+=blockBytes(t.storage);
+  for (auto& t:insetTextures) textures+=blockBytes(t.storage);
+  const auto graphics=textures+output.StorageBytes()+stream.storageBytes();
+  // hbloader reserves almost the whole process allowance before launch.
+  // Report newlib's live allocation separately. Graphics is a subset.
+  const auto heap=mallinfo();
+  const auto base=reinterpret_cast<uintptr_t>(fake_heap_start);
+  const auto end=reinterpret_cast<uintptr_t>(fake_heap_end);
+  const size_t limit=base && end>base ? end-base : 0;
+  std::fprintf(stderr,"[RA3 memory] swaps=%u heap_kib=%zu arena_kib=%zu limit_kib=%zu graphics_kib=%zu texture_kib=%zu\n",
+               swaps,heap.uordblks/1024,heap.arena/1024,limit/1024,graphics/1024,textures/1024);
 }
 
 const char* DekoIndexedProcessor::DrawLayer(const std::optional<world::Material>& material) {
@@ -837,7 +885,9 @@ void DekoIndexedProcessor::IssueSwap(uint32_t front,uint32_t width,uint32_t heig
     std::fprintf(stderr,"[RA3 view] scene=%u at frame=%u\n",unsigned(scene),worldFrames);
   }
   haveUi=haveWorld=false;
-  if ((++swaps%60)==0 || swaps==1) {
+  ++swaps;
+  sampleResources(presentedWorld);
+  if ((swaps%60)==0 || swaps==1) {
     const uint64_t now=duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
     const auto& w=pacing.window;
     const auto& tiles=output.GridUploads();

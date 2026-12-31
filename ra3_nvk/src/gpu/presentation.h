@@ -27,6 +27,12 @@ class Presentation {
   uint32_t w = 0, h = 0;
 
  public:
+  size_t storageBytes() {
+    size_t total=blockBytes(copy.code,movie.code);
+    for (auto& shader:shaders) total+=blockBytes(shader.code);
+    for (auto& slot:slots) total+=blockBytes(slot.descriptors,slot.rgba);
+    return total;
+  }
   static constexpr uint32_t aligned(uint32_t n) {
     return (n + DK_MEMBLOCK_ALIGNMENT - 1) & ~(DK_MEMBLOCK_ALIGNMENT - 1);
   }
